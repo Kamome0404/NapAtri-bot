@@ -1,0 +1,243 @@
+{
+  "installation": {
+    "profile": "atori",
+    "botUid": "",
+    "ownerUid": "",
+    "privateScope": "friends",
+    "allowedGroups": [],
+    "ownerMemory": true,
+    "groupScope": "selected",
+    "eventMemory": true,
+    "operatorConsent": true,
+    "groupMemory": true
+  },
+  "napcat": {
+    "wsUrl": "ws://127.0.0.1:3001",
+    "token": ""
+  },
+  "llm": {
+    "baseUrl": "https://api.deepseek.com",
+    "apiKey": "",
+    "model": "deepseek-flash",
+    "temperature": 0.8,
+    "maxTokens": 400
+  },
+  "webui": {
+    "uiPort": 3211,
+    "apiPort": 3210
+  },
+  "reply": {
+    "private": true,
+    "privateFriendsOnly": true,
+    "groupOnlyAt": true,
+    "groupIds": [],
+    "quotaEnabled": true,
+    "maxPer10Min": 6,
+    "contextOnStart": 0,
+    "lastMessages": 12,
+    "bufferSize": 48,
+    "autoPick": false,
+    "perMessagePick": false,
+    "joinInteresting": false,
+    "followUp": true,
+    "ownerNoLimit": false,
+    "ownerSkipCooldown": false,
+    "ownerAnywhere": false,
+    "autoSearch": false,
+    "humanTease": false,
+    "antiRepeat": true,
+    "smartGate": true
+  },
+  "memoryTurns": 8,
+  "addressing": {
+    "clean": true
+  },
+  "groups": {
+    "muted": [],
+    "separateMemory": true
+  },
+  "friends": {
+    "muted": []
+  },
+  "memory": {
+    "enabled": false,
+    "permanent": false,
+    "privateFacts": false
+  },
+  "learning": {
+    "enabled": false
+  },
+  "autobio": {
+    "inject": true,
+    "autoRecall": true,
+    "consolidate": true,
+    "autoPending": true
+  },
+  "emotionState": {
+    "enabled": true,
+    "inject": true
+  },
+  "search": {
+    "enabled": true,
+    "browserFallback": false,
+    "engines": [
+      "bing",
+      "sogou"
+    ],
+    "maxResults": 3,
+    "timeoutMs": 9000
+  },
+  "link": {
+    "enabled": true,
+    "onlyWhenMentioned": true,
+    "browserFallback": false,
+    "blockPrivateHost": true
+  },
+  "vision": {
+    "enabled": true,
+    "baseUrl": "http://127.0.0.1:11434",
+    "model": "qwen2.5vl:7b",
+    "fastModel": "qwen2.5vl:3b",
+    "warmup": false,
+    "lazy": true,
+    "voiceExclusive": false,
+    "onlyWhenAsked": true,
+    "autoStart": false
+  },
+  "media": {
+    "tts": {
+      "enabled": false,
+      "protocol": "bridge"
+    },
+    "asr": {
+      "enabled": false
+    },
+    "ollama": {
+      "enabled": true
+    },
+    "rvc": {
+      "enabled": false
+    },
+    "drawing": {
+      "provider": "none",
+      "enabled": false,
+      "sketchEnabled": false,
+      "qqReply": false
+    }
+  },
+  "ear": {
+    "enabled": true,
+    "url": "",
+    "externalOnly": true
+  },
+  "voice": {
+    "enabled": false
+  },
+  "fileRead": {
+    "enabled": false,
+    "allowDirs": [],
+    "blockPrivateHost": true
+  },
+  "fileFind": {
+    "enabled": false,
+    "roots": []
+  },
+  "sites": {
+    "enabled": true,
+    "browser": {
+      "enabled": false
+    }
+  },
+  "space": {
+    "enabled": true,
+    "background": false
+  },
+  "agency": {
+    "enabled": true
+  },
+  "innerlife": {
+    "enabled": true
+  },
+  "autonomy": {
+    "enabled": false,
+    "curiosity": false,
+    "groupSpeak": false,
+    "noSing": true,
+    "diaryInPrompt": true
+  },
+  "privateAutonomy": {
+    "enabled": true
+  },
+  "private": {
+    "proactive": false
+  },
+  "proactiveV5": {
+    "enabled": true
+  },
+  "proactiveGate": {
+    "enabled": true
+  },
+  "autonomySend": {
+    "enabled": false
+  },
+  "qzone": {
+    "enabled": false,
+    "maxPerDay": 1,
+    "hourFrom": 11,
+    "hourTo": 22,
+    "chance": 0.5,
+    "boredWhen": 90,
+    "runtimeTool": true
+  },
+  "memes": {
+    "enabled": false
+  },
+  "poke": {
+    "enabled": false,
+    "pokeBack": false
+  },
+  "human": {
+    "enabled": true
+  },
+  "warmth": {
+    "enabled": false,
+    "comfortEnabled": false,
+    "groupSpeak": false
+  },
+  "stickers": {
+    "learn": false,
+    "onlyRate": 0.35,
+    "appendRate": 0.4,
+    "enabled": true
+  },
+  "selfReview": {
+    "enabled": false
+  },
+  "experiencePlan": {
+    "enabled": false
+  },
+  "quality": {
+    "enabled": false
+  },
+  "duel": {
+    "enabled": false
+  },
+  "fork": {
+    "enabled": false
+  },
+  "pyexec": {
+    "enabled": false
+  },
+  "preferenceMining": {
+    "enabled": false
+  },
+  "projects": {
+    "enabled": false
+  },
+  "shit": {
+    "enabled": false
+  },
+  "timeGate": {
+    "enabled": false
+  }
+}

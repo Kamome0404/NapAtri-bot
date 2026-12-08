@@ -1,0 +1,287 @@
+{
+  "哈哈大笑1.gif": {
+    "emotion": "哈哈大笑",
+    "use_when": "",
+    "desc": ""
+  },
+  "嘲笑1.gif": {
+    "emotion": "嘲笑",
+    "use_when": "",
+    "desc": ""
+  },
+  "好笑1.png": {
+    "emotion": "好笑",
+    "use_when": "聊天时表达幽默",
+    "desc": "一个简单的橙色背景，上面写着'好笑'"
+  },
+  "好笑2.jpg": {
+    "emotion": "好笑",
+    "use_when": "聊天时表达幽默感",
+    "desc": "黄色卡通动物表情包"
+  },
+  "好笑3.jpg": {
+    "emotion": "好笑",
+    "use_when": "开玩笑时",
+    "desc": "一个粉色长发的女孩表情包"
+  },
+  "委屈1.jpg": {
+    "emotion": "委屈",
+    "use_when": "被冷落/想被哄",
+    "desc": "玩偶特写配字委屈睦头"
+  },
+  "安慰1.jpg": {
+    "emotion": "安慰",
+    "use_when": "",
+    "desc": ""
+  },
+  "安慰2.jpg": {
+    "emotion": "安慰",
+    "use_when": "",
+    "desc": ""
+  },
+  "害怕1.gif": {
+    "emotion": "害怕",
+    "use_when": "",
+    "desc": ""
+  },
+  "害羞1.jpg": {
+    "emotion": "害羞",
+    "use_when": "",
+    "desc": ""
+  },
+  "平静1.gif": {
+    "emotion": "平静",
+    "use_when": "",
+    "desc": ""
+  },
+  "开心1.gif": {
+    "emotion": "开心",
+    "use_when": "",
+    "desc": ""
+  },
+  "开心2.jpg": {
+    "emotion": "开心",
+    "use_when": "",
+    "desc": ""
+  },
+  "开心3.jpg": {
+    "emotion": "开心",
+    "use_when": "",
+    "desc": ""
+  },
+  "得意1.jpg": {
+    "emotion": "得意",
+    "use_when": "成功或胜利时",
+    "desc": "一个卡通人物竖起大拇指"
+  },
+  "得意2.jpg": {
+    "emotion": "得意",
+    "use_when": "庆祝胜利或成功",
+    "desc": "一个可爱的卡通角色露出得意的笑容"
+  },
+  "得意3.gif": {
+    "emotion": "得意",
+    "use_when": "庆祝胜利",
+    "desc": "一个粉色头发的女孩在微笑"
+  },
+  "得意4.jpg": {
+    "emotion": "得意",
+    "use_when": "炫耀/挑衅/撩人",
+    "desc": "粉发女孩叼玫瑰"
+  },
+  "得意5.jpg": {
+    "emotion": "得意",
+    "use_when": "聊天中表达自信或胜利",
+    "desc": "一个戴着眼镜的动漫角色竖起大拇指"
+  },
+  "思考1.gif": {
+    "emotion": "思考",
+    "use_when": "",
+    "desc": ""
+  },
+  "思考2.gif": {
+    "emotion": "思考",
+    "use_when": "",
+    "desc": ""
+  },
+  "悲伤1.gif": {
+    "emotion": "悲伤",
+    "use_when": "",
+    "desc": ""
+  },
+  "悲伤2.jpg": {
+    "emotion": "悲伤",
+    "use_when": "",
+    "desc": ""
+  },
+  "惊悚微笑1.gif": {
+    "emotion": "惊悚微笑",
+    "use_when": "",
+    "desc": ""
+  },
+  "惊讶1.gif": {
+    "emotion": "惊讶",
+    "use_when": "遇到意外情况时",
+    "desc": "一个绿发女孩惊讶的表情"
+  },
+  "惊讶2.jpg": {
+    "emotion": "惊讶",
+    "use_when": "聊天中表达惊讶",
+    "desc": "一个惊讶表情的卡通女孩"
+  },
+  "感叹1.gif": {
+    "emotion": "感叹",
+    "use_when": "",
+    "desc": ""
+  },
+  "拒绝1.jpg": {
+    "emotion": "拒绝",
+    "use_when": "",
+    "desc": ""
+  },
+  "撒娇1.jpg": {
+    "emotion": "撒娇",
+    "use_when": "在与朋友聊天时",
+    "desc": "一个粉色头发的卡通角色在黑板上写字"
+  },
+  "撒娇2.gif": {
+    "emotion": "撒娇",
+    "use_when": "和朋友聊天时",
+    "desc": "一个穿着军装的卡通角色抱着一只小动物"
+  },
+  "撒娇3.gif": {
+    "emotion": "撒娇",
+    "use_when": "",
+    "desc": ""
+  },
+  "撒娇4.gif": {
+    "emotion": "撒娇",
+    "use_when": "",
+    "desc": ""
+  },
+  "无聊1.gif": {
+    "emotion": "无聊",
+    "use_when": "",
+    "desc": ""
+  },
+  "无能为力1.gif": {
+    "emotion": "无能为力",
+    "use_when": "",
+    "desc": ""
+  },
+  "无语1.gif": {
+    "emotion": "无语",
+    "use_when": "被蠢到无话可说时",
+    "desc": "Q版蓝发女孩面无表情"
+  },
+  "无语2.jpg": {
+    "emotion": "无语",
+    "use_when": "无聊的时候",
+    "desc": "一个卡通人物戴着墨镜"
+  },
+  "无语3.png": {
+    "emotion": "无语",
+    "use_when": "尴尬或无奈的场合",
+    "desc": "一个红色背景上的白色汉字"
+  },
+  "无语4.jpg": {
+    "emotion": "无语",
+    "use_when": "尴尬或无奈的场合",
+    "desc": "一个黑色的猫头表情包"
+  },
+  "无语5.png": {
+    "emotion": "无语",
+    "use_when": "尴尬或无奈的场合",
+    "desc": "一个黑色背景上的白色文字"
+  },
+  "无语6.jpg": {
+    "emotion": "无语",
+    "use_when": "聊天时表达无奈或无语",
+    "desc": "一个紫色头发的动漫角色"
+  },
+  "无语7.gif": {
+    "emotion": "无语",
+    "use_when": "无聊的时候",
+    "desc": "一个像素风格的卡通角色"
+  },
+  "无语8.jpg": {
+    "emotion": "无语",
+    "use_when": "在感到困惑或无奈时",
+    "desc": "一个卡通人物在投降"
+  },
+  "无语9.gif": {
+    "emotion": "无语",
+    "use_when": "无聊的时候",
+    "desc": "一个紫色头发的卡通人物皱眉"
+  },
+  "无语10.gif": {
+    "emotion": "无语",
+    "use_when": "尴尬或无奈的场合",
+    "desc": "一个穿着蓝色和红色衣服的卡通角色"
+  },
+  "生气1.jpg": {
+    "emotion": "生气",
+    "use_when": "",
+    "desc": ""
+  },
+  "生气2.gif": {
+    "emotion": "生气",
+    "use_when": "",
+    "desc": ""
+  },
+  "疑惑1.jpg": {
+    "emotion": "疑惑",
+    "use_when": "困惑或思考时",
+    "desc": "一只模糊的动物表情包"
+  },
+  "疑惑2.jpg": {
+    "emotion": "疑惑",
+    "use_when": "困惑时",
+    "desc": "一个卡通人物表情包"
+  },
+  "疑惑3.jpg": {
+    "emotion": "疑惑",
+    "use_when": "对某事感到困惑时",
+    "desc": "一个黄色的笑脸表情包"
+  },
+  "疑惑4.jpg": {
+    "emotion": "疑惑",
+    "use_when": "困惑或不解的场合",
+    "desc": "一只惊讶的猫表情包"
+  },
+  "答应1.gif": {
+    "emotion": "答应",
+    "use_when": "",
+    "desc": ""
+  },
+  "羞涩1.gif": {
+    "emotion": "羞涩",
+    "use_when": "约会时",
+    "desc": "蓝眼睛的动漫女孩露出害羞的表情"
+  },
+  "羞涩2.gif": {
+    "emotion": "羞涩",
+    "use_when": "约会场合",
+    "desc": "一个白发女孩露出害羞的表情"
+  },
+  "难过1.gif": {
+    "emotion": "难过",
+    "use_when": "对方诉苦/自己撑不住",
+    "desc": "蓝发女孩哭着崩溃"
+  },
+  "震惊1.jpg": {
+    "emotion": "震惊",
+    "use_when": "网络聊天",
+    "desc": "一个金色的锁和两个金色的靴子"
+  },
+  "震惊2.jpg": {
+    "emotion": "震惊",
+    "use_when": "惊讶或意外的场合",
+    "desc": "一只拟人化的猫角色表情包"
+  },
+  "震惊3.jpg": {
+    "emotion": "震惊",
+    "use_when": "在听到令人惊讶的消息时",
+    "desc": "一只卡通猫张大嘴巴，表情夸张"
+  }
+}

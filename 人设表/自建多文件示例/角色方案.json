@@ -1,0 +1,12 @@
+{
+  "schema": "qq-role-table-v1",
+  "core": ["00-核心.md"],
+  "ownerOnly": ["20-仅管理者.md"],
+  "maxExtra": 2,
+  "rules": [
+    { "keywords": ["你好", "早上好", "晚安"], "files": ["10-招呼.md"] },
+    { "keywords": ["约定", "偏好"], "files": ["20-仅管理者.md"] }
+  ],
+  "modules": { "voice": "10-招呼.md", "chatStyle": "10-招呼.md" },
+  "fallback": "00-核心.md"
+}

@@ -1,0 +1,32 @@
+# Runtime / dependencies
+runtime/
+node_modules/
+**/node_modules/
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+
+# Local state and secrets
+bot/data/
+bot/config.json
+bot/*.local.json
+.env
+.env.*
+*.log
+*.pid
+*.lock
+
+# Cache and build output
+bot/webui-cache/
+bot/cache/
+bot/tmp/
+dist/
+build/
+
+# Release artifacts
+*.zip
+*.7z
+*.rar
+*.exe
+*.msi

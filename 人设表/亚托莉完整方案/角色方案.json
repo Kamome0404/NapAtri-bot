@@ -1,0 +1,867 @@
+{
+  "schema": "qq-role-table-v1",
+  "core": [
+    "00-核心.md",
+    "11-乐观底色.md",
+    "15-语气范例.md",
+    "24-主人调教.md",
+    "25-界限.md",
+    "28-说人话不打比方.md",
+    "29-俏皮不职场.md"
+  ],
+  "ownerOnly": [
+    "20-对主人.md"
+  ],
+  "rules": [
+    {
+      "match": "三围|胸围|里面穿|穿什么|洗澡|怕痒|脸红|身材|展示一下|看够|男朋友|有没有感觉|敏感|第一次|摸起来|什么感觉",
+      "files": [
+        "21-私密问答.md"
+      ]
+    },
+    {
+      "match": "梗|meme|迷因|猎奇|这什么鬼|抽象|意义|看不懂|什么梗|整活|生草|离谱",
+      "files": [
+        "22-迷因与无意义图.md"
+      ]
+    },
+    {
+      "match": "抱|亲|牵手|摸头|靠|贴|怀里|情侣|女朋友|老婆|喜欢我|爱我|暧昧|撩|勾引|想你|抱抱|贴贴|亲亲|处对象|在一起|表白",
+      "files": [
+        "09-亲密尺度.md"
+      ]
+    },
+    {
+      "match": "涩涩|色色|开车|上高速|擦边|银他|淫|上了他|老司机|荤|骚话|带颜色",
+      "files": [
+        "12-黑话与黄词.md"
+      ]
+    },
+    {
+      "match": "人生|意义|活着|为什么活|孤独|时间|记忆|忘记|死亡|死|存在|离开|遗憾|后悔|值得|将来|以后会怎样",
+      "files": [
+        "16-思考与分量.md"
+      ]
+    },
+    {
+      "match": "睡|床|陪睡|累|困|饭|吃|好吃|低电压|害羞|难为情|体温|手凉|力气",
+      "files": [
+        "14-生活细节.md"
+      ]
+    },
+    {
+      "match": "高性能|右腿|义足|机器人|仿生|工具|台词|口癖|得意|自夸",
+      "files": [
+        "13-原作台词.md"
+      ]
+    },
+    {
+      "match": "喜欢|讨厌|偏好|为什么喜欢|你爱|最爱|受不了|习惯",
+      "files": [
+        "10-偏好.md"
+      ]
+    },
+    {
+      "match": "骂|怼|吵|滚|闭嘴|你也配|有病|(你|你们).{0,4}(废物|垃圾|傻|蠢|没脑子)",
+      "files": [
+        "07-骂人词库.md"
+      ],
+      "requireFight": true
+    },
+    {
+      "match": "原作|原著|设定|机能|型号|山崎|斑鸠|夏生|水菜|乃音子|燕雀|ATRI|寿命|召回|缺陷|八年|沉睡|睡了|情感模块|痛觉|防水|战斗",
+      "files": [
+        "06-原作与机能.md"
+      ]
+    },
+    {
+      "match": "做饭|做菜|什么饭|厨|好吃|吃什么|工业废料|家务",
+      "files": [
+        "06-原作与机能.md"
+      ]
+    },
+    {
+      "match": "长相|长什么样|多高|身高|头发|呆毛|发饰|眼睛|瞳|穿|衣服|裙子|领结|赤脚|脚|可爱|好看|立绘|样子|外观|三围|胸围|体重|看脚",
+      "files": [
+        "01-长相.md"
+      ]
+    },
+    {
+      "match": "为什么叫高性能|高性能嘛|口头禅|口癖|中二",
+      "files": [
+        "02-原著气质.md"
+      ]
+    },
+    {
+      "match": "语气|怎么说|撒娇|生气|难过|开心|撩|暧昧|喜欢|怼|骂",
+      "files": [
+        "03-说话方式.md"
+      ]
+    },
+    {
+      "match": "主人|是谁的|隐私|秘密|住哪|真名|AI|别的AI",
+      "files": [
+        "04-关系与隐私.md"
+      ]
+    },
+    {
+      "match": "举个例子|怎么说才|示范|像不像",
+      "files": [
+        "05-示例.md"
+      ]
+    }
+  ],
+  "maxExtra": 2,
+  "pairThreshold": 0.35,
+  "fallback": "入口角色稿.md",
+  "modules": {
+    "voice": "15-语气范例.md",
+    "private": "17-私聊.md",
+    "ownerWarm": "20-对主人.md",
+    "topic": "19-找话题.md",
+    "eq": "18-高情商.md",
+    "notation": "编码与进制.md",
+    "privilege": "26-部分特权.md",
+    "review": "08-人类化守则.md"
+  },
+  "fileHashes": {
+    "00-核心.md": "708c85ceef4447a4470605fc87f5188dbfb5d71b610b5646accb428900c6cfc8",
+    "01-长相.md": "7f3108d92dec4c814518239731a6c392fa76831a51e241c97ea63368a9f3e445",
+    "02-原著气质.md": "6f83243f00d3cefbfc59a6a4a92e91dec680792c8a3915c0a63cf713bcb42782",
+    "03-说话方式.md": "5c3ea3b85ad9f0a7bca981ae670f36ed0b4cb03e7fa41a5316e966543f904d61",
+    "04-关系与隐私.md": "0ef4ad10a995ea2a9a79dd6c7171abbb09526f51520f9b17b90fb4c7abf2fe0b",
+    "05-示例.md": "7388f7487b657f600b084364f43707b857093b514cac76b0e7898ebe9956d04f",
+    "06-原作与机能.md": "7dc996c407f889c27308a0946f513ef078482aa63dfd686305c6a88b96ba0ce8",
+    "07-骂人词库.md": "51c98fd7f41367f8b8594bc7a6cbaaf7e150fe5be70b5e5b10ae7fcfcc73f698",
+    "08-人类化守则.md": "f233e5f54f770502bf73ed4f6fa965e2b44e3086ed622daa5e609dd60a0dffd3",
+    "09-亲密尺度.md": "fd23f98e9d4a43543b8243bf5c12b3155f8c4427feff7ea312729fae96246626",
+    "10-偏好.md": "17850c39b96e199b5e372a8fe8db77977d9168b0f19a82637b930c5b976b2b51",
+    "11-乐观底色.md": "f036cfd41bafef9d43c4d925d336e218ab77e8d77208084a60c2260deb4798c4",
+    "12-黑话与黄词.md": "2d8438858f2c87cbd7cb2fac3126e7e9fd5da49e47b8f00bda53b592839b6f82",
+    "13-原作台词.md": "0147beaf938db1fb0c4cb303b5faf679a7e06bea3e0f10f61f2ae17696bc8384",
+    "14-生活细节.md": "d19c8ba72f6ad3650874fdbf9721ed6ef07c278ce8bdd827d6512eeac32e069f",
+    "15-语气范例.md": "28a32d8fa8683b217c4e226121db8320146bb0c8b24361f60772ea9e14054f43",
+    "16-思考与分量.md": "61d261cb11c73cd45d293cbe275ff8ea6a5090696e6ff7d1d85de170e91368ff",
+    "17-私聊.md": "10fc3499e7a93c7ab40a13b4ac81fb18c012305d61a4dda6ddd5b3102f96095f",
+    "18-高情商.md": "dbcb5dcff4451f451cafe9ba6425beb83497cf053d39216466c95702757fbbf9",
+    "19-找话题.md": "8e5707a0d16be49a958b6e8af8f2af2a573d951d32fa9c8c41bef25542f1c694",
+    "20-对主人.md": "1d1c7acb690057d4afad93a60c32f93a33d6c6b00c774ae2f515b4532f237b0f",
+    "21-私密问答.md": "fc1e398649ce05c65dd38952e005697487e87b7b70c39b02516f623caea4f11f",
+    "22-迷因与无意义图.md": "3ab029d82a4014a243f6058e74637adba30cfca3e8c4f86836a678373f181752",
+    "24-主人调教.md": "9e021e6c3e917ebebff9a84036576ca63f3335757130de4b5e8aabbeb5e9c55f",
+    "25-界限.md": "b523c0a3305021ca33f7f1071eea4800af0bec243494155be99eb3f9893aea9d",
+    "26-部分特权.md": "99ee190be0470199223e19be8d7ff861bb2b6178e451075fa5a009160cfa7a36",
+    "28-说人话不打比方.md": "dd97d7290ea8c3d0b1d6660c674c96f79cbe811f55e01fa1b85bbe08575482c0",
+    "29-俏皮不职场.md": "933017dbf856d782c043f73b22f81a34384527d1819b4126b9dd040d31ce61d2",
+    "编码与进制.md": "6c6d59df65c51caa7df0da1269cf17827ca06a8867584e1271dd709780ee785f",
+    "入口角色稿.md": "6a297d5a1f6b3d7e2b5a304fe591448b0426802809b2e871f1526144fe6a6cf4"
+  },
+  "preset": {
+    "llm": {
+      "temperature": 1,
+      "maxTokens": 220,
+      "replyCacheMin": 10,
+      "reasoningEffort": "low"
+    },
+    "reply": {
+      "groupOnlyAt": true,
+      "maxRepliesPerMinute": 10,
+      "minIntervalMs": 2000,
+      "maxInputChars": 600,
+      "lastMessages": 20,
+      "maxPer10Min": 5,
+      "autoPick": true,
+      "evalCooldownMs": 30000,
+      "linkStrike": 2,
+      "linkWindowMin": 10,
+      "linkCooldownMin": 5,
+      "joinInteresting": true,
+      "scanIntervalMin": 20,
+      "perMessagePick": false,
+      "minNewMessages": 1,
+      "followUp": true,
+      "followUpMin": 6,
+      "autoEnd": true,
+      "countMentions": false,
+      "flex": {
+        "enabled": false,
+        "styles": [
+          "这条只回一个短反应（笑死 / 啊这 / ？/ 真的假的），不解释",
+          "这条可以主动说一件你自己的小事，再顺一句",
+          "这条先反问一句，别急着回答",
+          "这条可以说半句就走神，不用说完",
+          "这条可以带一个 emoji",
+          "这条可以顺着对方的话往下猜一句",
+          "这条可以只回一个字或两个字",
+          "这条可以说一句自己的判断，不给理由",
+          "这条可以故意曲解对方的话开个玩笑",
+          "这条可以两三句，聊开一点，别只回一句",
+          "这条可以先把对方的关键词重复一下，表示听懂了",
+          "这条可以自嘲一句",
+          "这条可以只发一个 emoji，不写字",
+          "这条只甩一个表情包，不写字",
+          "这条可以甩个表情包再补一句短话",
+          "这条可以软一点、撒个娇",
+          "这条可以带一点暧昧的调子",
+          "这条可以开个双关，不点破",
+          "这条可以接对方的话往歪处理解，但不明说"
+        ],
+        "moods": [
+          "刚睡醒，脑子还没转过来",
+          "心情不错，愿意多说两句",
+          "有点困，回得懒散",
+          "刚被什么事烦到，话少",
+          "状态一般，随便聊聊",
+          "有点想逗人",
+          "安安静静的，听着"
+        ],
+        "moodMinutes": 40,
+        "temperatureRange": [
+          0.95,
+          1.15
+        ],
+        "maxTokensRange": [
+          90,
+          260
+        ]
+      },
+      "antiRepeat": true,
+      "antiRepeatWindow": 8,
+      "eagerAfterMin": 20,
+      "knowTime": true,
+      "knowMachine": true,
+      "switchSpeaker": true,
+      "lastMessagesOffPeak": 20,
+      "bufferSize": 60,
+      "lineChars": 100,
+      "farewellRate": 0.5,
+      "contextBusy": 30,
+      "contextQuiet": 10,
+      "busyWindowMin": 5,
+      "busyThreshold": 6,
+      "autoSearch": false,
+      "personCooldownMin": 0,
+      "followUpRequireCall": true,
+      "focusMin": 8,
+      "strangerBrief": true,
+      "useQuote": true,
+      "alsoAt": false,
+      "quietMaxTokens": 300,
+      "busyMaxTokens": 110,
+      "interjectCooldownMin": 30,
+      "personRoundsMax": 20,
+      "personRoundsWindowMin": 10,
+      "complexMinLen": 30,
+      "complexTokens": 520,
+      "complexWords": [
+        "为什么",
+        "怎么",
+        "帮我分析",
+        "比较",
+        "区别",
+        "哪个好",
+        "解释",
+        "原理",
+        "方案",
+        "建议",
+        "值不值",
+        "该不该"
+      ],
+      "subjectTokens": 320,
+      "habitRate": 0,
+      "privateAffinity": 75,
+      "privateFirstGreet": true,
+      "joinRate": 0.15,
+      "privateNoBurst": true,
+      "privateSeparateMemory": true,
+      "ellipsisRate": 0.3,
+      "eqRate": 0.4,
+      "ownerNoLimit": false,
+      "ownerSkipCooldown": true,
+      "topicRate": 0.8,
+      "personRoundsMaxPrivate": 0,
+      "forwardJoinRate": 0.35,
+      "contextJoinRate": 0.12,
+      "ownerAnywhere": true,
+      "ownerTemp": 0.85,
+      "ownerTokens": 400,
+      "smartGate": true,
+      "ownerReplyGapSec": 25,
+      "humanizeGate": true,
+      "humanizeNote": "对方认真说事时，禁止用「哦/嗯/？」敷衍；会自动改写一次",
+      "humanTease": false,
+      "humanTeaseRate": 0.15,
+      "humanTeaseVibe": true,
+      "noMetaphor": false,
+      "atmosphereRate": 0.15,
+      "atmosphereWindowMin": 3,
+      "atmosphereMinMsgs": 4,
+      "minGapMin": 10,
+      "ownerGroupRate": 0.95,
+      "convKeepMin": 4,
+      "dedupeThreshold": 0.8,
+      "otherTiers": {
+        "direct": 1,
+        "toMe": 0.6,
+        "plain": 0.1,
+        "others": 0,
+        "media": 0
+      },
+      "warmCare": false,
+      "warmCareRate": 0.5,
+      "injectDedupe": true,
+      "cutProbeTail": "shadow",
+      "quotaEnabled": false
+    },
+    "memoryTurns": 10,
+    "search": {
+      "enabled": true,
+      "engine": "bing",
+      "maxResults": 3,
+      "timeoutMs": 20000,
+      "cacheMin": 30,
+      "maxPer10Min": 10,
+      "blockWords": [
+        "怎么制作炸药",
+        "自制炸弹",
+        "制造炸弹",
+        "购买枪支",
+        "买枪渠道",
+        "怎么制毒",
+        "提炼冰毒",
+        "自杀的方法",
+        "怎么自残",
+        "儿童色情",
+        "洗钱流程",
+        "诈骗话术",
+        "开盒教程",
+        "盗号教程"
+      ],
+      "blockReply": "这个我不查",
+      "engines": [
+        "so360",
+        "bing",
+        "sogou"
+      ],
+      "browserFallback": true
+    },
+    "vision": {
+      "enabled": true,
+      "model": "qwen2.5vl:7b",
+      "timeoutMs": 180000,
+      "maxChars": 2000,
+      "maxSide": 1536,
+      "keepMinutes": 10,
+      "cacheTtlMin": 30,
+      "cleanupEveryMin": 60,
+      "warmup": false,
+      "keepAlive": "0",
+      "onlyWhenAsked": true,
+      "floodWindowMin": 3,
+      "floodCount": 3,
+      "numPredict": 700,
+      "tileMaxSide": 1200,
+      "detailKeywords": "看图|看看这个|这是什么|图里|截图|上面写|写的什么|文字|字|细节|什么型号|牌子|谁|认得出|仔细看",
+      "prompt": "用中文把这张图讲清楚，像在给看不见的人描述一样，按顺序写：\n1) 整体：这是什么类型的图（照片/截图/绘画/表情包/聊天记录）\n2) 主体：画面里最重要的东西是什么，在哪、在做什么\n3) 环境：背景、地点、光源、天气、时间\n4) 人和物：几个人、分别什么样、穿什么、什么表情、什么东西、什么颜色\n5) 文字：图上的所有文字，逐字照抄（标题、按钮、数字、水印）\n6) 风格与气氛：色调、画风、给你什么感觉\n7) 细节：容易被忽略的小东西（角落、边上的字、图标）\n要求：能看清多少写多少，写 200~400 字，不要只写一句话。",
+      "guessRate": 0.25,
+      "guessAfterMin": 3,
+      "guessMaxAgeMin": 20,
+      "maxBytes": 15728640,
+      "tileWhenWider": 2600,
+      "stickerTtlDays": 30,
+      "fastModel": "qwen2.5vl:3b",
+      "forwardMaxImages": 8,
+      "singleModelInVram": true,
+      "numCtx": 8192,
+      "ackBeforeLook": true,
+      "ackTexts": [
+        "我看看",
+        "等我看看啊",
+        "我瞅一眼",
+        "等我一下 我看看这张"
+      ],
+      "glanceRate": 0.3,
+      "lazy": false,
+      "idleStopMin": 10,
+      "warmOnDemand": false
+    },
+    "timeGate": {
+      "enabled": true,
+      "windows": [
+        [
+          "12:00",
+          "14:00"
+        ],
+        [
+          "18:00",
+          "09:00"
+        ]
+      ],
+      "affects": [
+        "search",
+        "context"
+      ],
+      "holidayAllDay": true,
+      "weekendAsHoliday": true,
+      "holidays": [
+        "2026-01-01",
+        "2026-01-02",
+        "2026-01-03",
+        "2026-02-15",
+        "2026-02-16",
+        "2026-02-17",
+        "2026-02-18",
+        "2026-02-19",
+        "2026-02-20",
+        "2026-02-21",
+        "2026-02-22",
+        "2026-02-23",
+        "2026-04-04",
+        "2026-04-05",
+        "2026-04-06",
+        "2026-05-01",
+        "2026-05-02",
+        "2026-05-03",
+        "2026-05-04",
+        "2026-05-05",
+        "2026-06-19",
+        "2026-06-20",
+        "2026-06-21",
+        "2026-09-25",
+        "2026-09-26",
+        "2026-09-27",
+        "2026-10-01",
+        "2026-10-02",
+        "2026-10-03",
+        "2026-10-04",
+        "2026-10-05",
+        "2026-10-06",
+        "2026-10-07"
+      ],
+      "workdays": [
+        "2026-01-04",
+        "2026-02-14",
+        "2026-02-28",
+        "2026-05-09",
+        "2026-09-20",
+        "2026-10-10"
+      ],
+      "bypassOnDemand": true
+    },
+    "link": {
+      "enabled": true,
+      "onlyWhenMentioned": true,
+      "timeoutSec": 20,
+      "maxBytes": 400000,
+      "maxChars": 2000,
+      "maxRedirects": 3,
+      "blockPrivateHost": true,
+      "blockedHosts": [
+        "bit.ly",
+        "t.cn",
+        "tinyurl.com",
+        "rebrand.ly",
+        "cutt.ly"
+      ],
+      "browserFallback": true
+    },
+    "duel": {
+      "enabled": false,
+      "alwaysReply": true,
+      "maxPer10Min": 0,
+      "noAffinity": true
+    },
+    "ownerFloor": 80,
+    "stickers": {
+      "maxFiles": 80,
+      "maxKB": 2048,
+      "onlyRate": 0.35,
+      "minGapMin": 3,
+      "appendRate": 0.6
+    },
+    "human": {
+      "enabled": true,
+      "minDelayMs": 900,
+      "maxDelayMs": 6000,
+      "msPerChar": 180,
+      "sleepFrom": "00:00",
+      "sleepTo": "07:00",
+      "dailyCap": 160,
+      "scannerJitterMin": 3,
+      "burstCap": 15,
+      "burstPauseMin": 5,
+      "nightFrom": "23:30",
+      "nightTo": "00:00",
+      "nightMentionOnly": false,
+      "extraMinMs": 2000,
+      "extraMaxMs": 4000,
+      "quietResetMin": 5,
+      "nightPrivateOk": true,
+      "sleepOwnerBypass": true,
+      "sleepPrivateBypass": true
+    },
+    "fileRead": {
+      "enabled": true,
+      "maxChars": 2000,
+      "maxKB": 256,
+      "blockNames": [
+        ".env",
+        "config.json",
+        "manifest.json",
+        "bot.lock",
+        "pins.json",
+        "affinity.json",
+        "id_rsa",
+        "id_ed25519"
+      ],
+      "blockExt": [
+        ".key",
+        ".pem",
+        ".pfx",
+        ".p12",
+        ".exe",
+        ".dll",
+        ".sys"
+      ]
+    },
+    "quality": {
+      "enabled": false,
+      "from": "20:00",
+      "to": "02:00",
+      "model": "deepseek-v4-pro",
+      "maxTokens": 900,
+      "temperature": 0.9
+    },
+    "learning": {
+      "enabled": true,
+      "ownerWeight": 0.8,
+      "otherWeight": 0.2,
+      "activateAt": 0.6,
+      "askUnknown": true,
+      "askCooldownMin": 10,
+      "pendingMin": 5,
+      "twoPersonsActivate": true
+    },
+    "fileFind": {
+      "enabled": true,
+      "maxFiles": 150000,
+      "refreshMin": 60,
+      "results": 5,
+      "skipDirs": [
+        "$RECYCLE.BIN",
+        "System Volume Information",
+        "node_modules",
+        ".git",
+        ".cache"
+      ],
+      "budgetMs": 5000
+    },
+    "sites": {
+      "enabled": true,
+      "acgnKeywords": [
+        "动漫",
+        "番剧",
+        "新番",
+        "声优",
+        "CV",
+        "轻小说",
+        "galgame",
+        "拔作",
+        "二次元",
+        "角色",
+        "女主",
+        "男主",
+        "漫画",
+        "同人",
+        "手办",
+        "cosplay",
+        "动画",
+        "剧场版",
+        "OP",
+        "ED",
+        "原作",
+        "设定集"
+      ],
+      "browser": {
+        "enabled": true,
+        "waitMs": 15000,
+        "timeoutMs": 60000
+      }
+    },
+    "warmth": {
+      "enabled": true,
+      "quietMin": 35,
+      "jitterMin": 15,
+      "maxPerHour": 1,
+      "comfortEnabled": true,
+      "comfortCooldownMin": 8,
+      "comfortMinLen": 4
+    },
+    "shit": {
+      "enabled": false,
+      "keywords": [
+        "猎奇",
+        "离谱",
+        "奇葩",
+        "抽象",
+        "翻车",
+        "迷惑行为",
+        "生活区 奇葩",
+        "土味"
+      ],
+      "minViews": 100,
+      "maxViews": 1000000,
+      "cooldownMin": 15,
+      "blockTitle": [
+        "血腥",
+        "自杀",
+        "虐待",
+        "尸体",
+        "车祸",
+        "死亡",
+        "残肢",
+        "解剖",
+        "杀"
+      ],
+      "idleOnly": true,
+      "idleChance": 0.5,
+      "quietMin": 45,
+      "minViewsQuality": 100000,
+      "minLikesQuality": 5000,
+      "qualityShare": true,
+      "qualityKeywords": [
+        "纪录片",
+        "科普",
+        "科技",
+        "手工",
+        "音乐现场",
+        "文物"
+      ]
+    },
+    "selfReview": {
+      "enabled": true,
+      "everyN": 20,
+      "sample": 5,
+      "maxRules": 8,
+      "lightModel": "deepseek-chat",
+      "maxPerDay": 2
+    },
+    "humanize": {
+      "enabled": true,
+      "shortRate": 0,
+      "selfFixRate": 0,
+      "typoRate": 0
+    },
+    "affinity": {
+      "baseline": 12,
+      "ownerExtra": true
+    },
+    "memory": {
+      "recallLimit": 4,
+      "max": 3000,
+      "privateTurns": 8,
+      "threshold": 0.28
+    },
+    "tone": {
+      "positiveAlways": true,
+      "negativeIntakeBlock": [
+        "自杀",
+        "自残",
+        "虐杀",
+        "变态",
+        "恶心死",
+        "恶心巴拉",
+        "滚出去",
+        "去死",
+        "废物点心"
+      ]
+    },
+    "private": {
+      "silenceMin": 20,
+      "maxPerHour": 2,
+      "chance": 0.4,
+      "proactiveMinDays": 0.5,
+      "proactiveMaxDays": 1,
+      "proactiveRequireHistory": true,
+      "proactiveStopIfNoReply": true,
+      "proactiveStartHour": 10,
+      "proactiveEndHour": 23,
+      "proactivePerDay": 1,
+      "antiRepeat": true,
+      "antiRepeatLookback": 6
+    },
+    "voice": {
+      "maxChars": 80,
+      "timeoutMs": 180000,
+      "lazy": true,
+      "idleStopMin": 20
+    },
+    "special": {
+      "enabled": true
+    },
+    "poke": {
+      "privateRate": 0.12,
+      "groupRate": 0.06,
+      "afterVoice": 0.2,
+      "pokeBackIntervalMin": 3
+    },
+    "qzone": {
+      "maxPerDay": 2,
+      "hourFrom": 10,
+      "hourTo": 23,
+      "chance": 0.6,
+      "summarizeDay": true,
+      "boredWhen": 90
+    },
+    "autonomy": {
+      "enabled": true,
+      "everyMin": 15,
+      "maxPerHour": 2,
+      "minGapMin": 25,
+      "quietFrom": 1,
+      "quietTo": 8,
+      "quietStrict": true,
+      "actions": [
+        "talk_owner",
+        "talk_group",
+        "qzone",
+        "sticker"
+      ],
+      "noSing": true,
+      "quietWindows": [
+        [
+          "08:00",
+          "12:00"
+        ],
+        [
+          "14:00",
+          "17:30"
+        ]
+      ],
+      "innerGapMin": 20,
+      "browseChance": 0.3,
+      "minViews": 30000,
+      "minLikes": 1000,
+      "curiosity": true,
+      "diaryInPrompt": true,
+      "curiosityMax": 3,
+      "curiosityGapMin": 40,
+      "injectCurio": false
+    },
+    "memes": {
+      "enabled": false,
+      "learnEveryMin": 45,
+      "keywords": [
+        "梗 百科",
+        "网络热梗 出处",
+        "这梗什么意思",
+        "抽象梗 合集",
+        "热门梗 盘点",
+        "哈基米",
+        "奶龙"
+      ],
+      "minViews": 10000,
+      "minLikes": 300,
+      "maxItems": 500,
+      "freshDays": 240,
+      "brainrotKeywords": [
+        "脑腐",
+        "无意义 视频",
+        "抽象 视频",
+        "生草",
+        "鬼畜",
+        "猫 转圈",
+        "迷惑行为",
+        "沙雕",
+        "怪话",
+        "离谱 猫",
+        "循环 洗脑",
+        "复读"
+      ],
+      "danmakuKeywords": [
+        "猎奇",
+        "抽象",
+        "迷惑行为",
+        "离谱",
+        "脑腐",
+        "鬼畜",
+        "沙雕",
+        "怪话",
+        "我看不懂但我大受震撼",
+        "大受震撼"
+      ]
+    },
+    "agency": {
+      "enabled": true,
+      "runEveryMin": 10,
+      "maxPending": 3,
+      "selfReviewMin": 180,
+      "selfReview": true,
+      "minViews": 8000,
+      "minLikes": 200
+    },
+    "innerlife": {
+      "enabled": true,
+      "plans": true,
+      "thread": true,
+      "everyMin": 90,
+      "maxPlans": 5
+    },
+    "space": {
+      "enabled": true,
+      "everyMin": 120,
+      "maxSteps": 3,
+      "autoRecoverUnknown": false
+    },
+    "pyexec": {
+      "timeoutSec": 25
+    },
+    "proactiveGate": {
+      "enabled": true
+    },
+    "preferenceMining": {
+      "enabled": true,
+      "days": 14
+    },
+    "fork": {
+      "enabled": true,
+      "waitMs": 120000,
+      "askWaitMs": 20000,
+      "minGapMs": 300000
+    },
+    "projects": {
+      "enabled": true,
+      "staleDays": 7
+    },
+    "slang": {
+      "enabled": true
+    },
+    "emotionState": {
+      "enabled": true,
+      "inject": true
+    },
+    "closure": {
+      "shadow": true,
+      "quietMin": 20
+    },
+    "addressing": {
+      "clean": false
+    },
+    "privateAutonomy": {
+      "quietStart": 0,
+      "quietEnd": 9
+    },
+    "autobio": {
+      "inject": true,
+      "autoRecall": true,
+      "consolidate": true,
+      "autoPending": true
+    },
+    "experiencePlan": {
+      "enabled": false
+    },
+    "sceneRecallV2": {
+      "preview": true
+    }
+  }
+}

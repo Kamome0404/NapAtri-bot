@@ -1,0 +1,20 @@
+NapAtri
+Copyright (C) 2026 NapAtri contributors
+
+This project is distributed under the GNU Affero General Public License,
+version 3 or (at your option) any later version. See LICENSE for the full text.
+
+Third-party components and assets:
+
+- The AstrBot 4.30.3 compatibility bridge is AGPL-3.0-or-later.
+  See tools/astrbot-compat/LICENSE-AGPL-3.0.txt.
+- AstrBot itself is not bundled. Install it from its upstream project under
+  AstrBot's own license.
+- Node.js runtime: see runtime/LICENSE-Node.js.txt.
+- qrcode-generator: see runtime/LICENSE-qrcode-generator.txt.
+- NapCat, QQ, and other OneBot implementations are not bundled. Each is
+  installed and licensed separately by the user.
+- Stickers, persona text, and other creative assets are not automatically
+  covered by the code license. Confirm that you have redistribution rights
+  for them before publishing this package. If you do not, remove them from
+  the release.
