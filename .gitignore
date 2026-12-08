@@ -1,7 +1,4 @@
 # Runtime / dependencies
-runtime/
-node_modules/
-**/node_modules/
 .venv/
 venv/
 __pycache__/
@@ -30,3 +27,6 @@ build/
 *.rar
 *.exe
 *.msi
+
+# Vendored portable Node runtime (explicitly allowed)
+!runtime/node.exe
