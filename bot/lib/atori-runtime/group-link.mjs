@@ -245,11 +245,11 @@ export function createGroupLink({ bot, owner, groupEnabled, peerEnabled, live, p
       id(packet.user_id) === info.author && id(packet.message_id, MESSAGE) === info.eventId && recalled(info.room, info.eventId, info.author)
   }
   const waitEligible = row => !!row?.source && !row.source.callOnly && !row.source.replyId && !/^[\/#]/u.test(row.source.text.trim())
-  function refreshWaiting(state){
+  function refreshWaiting(state,packet){
     if(!state.waiting)return
-    const prefix=state.lane.readPrefix().entries
-    state.waiting.refresh(prefix.filter(row=>row.disposition==='chat').map(row=>state.entries.get(row.eventId)),
-      prefix.some(row=>row.disposition==='barrier'||row.disposition==='cut'))
+    const prefix=state.lane.readPrefix().entries, boundary=prefix.find(row=>row.disposition==='barrier'||row.disposition==='cut')
+    state.waiting.refresh(prefix.filter(row=>row.disposition==='chat').map(row=>state.entries.get(row.eventId)),!!boundary,
+      boundary?.disposition==='barrier'&&boundary.eventId===String(packet?.message_id)?packet:undefined)
   }
   function finishIngress(packet) {
     const info = packets.get(packet)
@@ -268,7 +268,7 @@ export function createGroupLink({ bot, owner, groupEnabled, peerEnabled, live, p
         (info.source.replyId && decision?.recipient !== 'bot')
       info.state.lane.classify(info.ticket, away && !!info.source && !info.legacy ? 'cut' : barrier ? 'barrier' : 'ignore')
     }
-    refreshWaiting(info.state)
+    refreshWaiting(info.state,packet)
     arm(info.state)
   }
 
@@ -462,7 +462,9 @@ export function createGroupLink({ bot, owner, groupEnabled, peerEnabled, live, p
         if (!chain() || !canSend(anchor,entries)) { dispose(state,picked.throughTicket);arm(state);return }
         nativeWait=matchingPluginWait(result,picked)
       }
-      if (nativeWait?.stopped) { dispose(state,picked.throughTicket);arm(state);return }
+      if (nativeWait?.stopped) {
+        report({ reason: 'plugin_stopped', phase: 'waiting', calls: 0 }); dispose(state,picked.throughTicket);arm(state);return
+      }
       if (reserveBatch && !state.budget) {
         // The lane may be retrying only its still-unsent prefix after a
         // cancellation. A second request still needs its own unused slot.
@@ -492,7 +494,7 @@ export function createGroupLink({ bot, owner, groupEnabled, peerEnabled, live, p
         if (!permit) return
         const texts = direct.map(row => row.text), hasMention = direct.some(row => row.callOnly)
         const spoken = texts.some(text => text.trim())
-        const opts = prepare(anchor, texts)
+        const opts = prepare(anchor, texts, entries)
         if (!opts) return
         const canChooseAngle = spoken && opts.replyAngle && typeof chooseAngle === 'function' && texts.every(text => readRequest(text).mode === 'none')
         let retained
@@ -502,12 +504,12 @@ export function createGroupLink({ bot, owner, groupEnabled, peerEnabled, live, p
         } catch {}
         if (!permit.current()) return
         const materials = []
-        const add = (source, value, ids, current, receiptCurrent = current, extraNear = false) => {
+        const add = (source, value, ids, current, receiptCurrent = current, extraNear = false, sdkTextPair = false) => {
           if (materials.length >= 24 || !safeIds(room, ids)) return false
           const key = `group-ref:${materials.length}`
           const ref = Object.freeze({ scopeKey: state.scopeKey, source, id: key, rev: turn.startSeq, digest: digest(JSON.stringify(value)) })
           sourceRows.set(key, { ...ref, state: 'current', current: () => valid() && safeIds(room, ids) && current() })
-          materials.push({ value, refs: [ref], ids, receiptCurrent, extraNear })
+          materials.push({ value, refs: [ref], ids, receiptCurrent, extraNear, sdkTextPair })
           return true
         }
         const quotes = new Set(direct.map(r => r.replyId).filter(Boolean))
@@ -575,7 +577,7 @@ export function createGroupLink({ bot, owner, groupEnabled, peerEnabled, live, p
           const ok = add('group-recent', { 类别: extraNear ? '同对象较早已确认近话' : '同对象已确认近话',
             对方原话: row.inputs.map(speech), 亚托莉已实发: replies.length === 1 ? replies[0] : replies,
             ...(row.partial ? { 完整回复未确认: true } : {}) }, row.deps,
-            () => nearBound(row), undefined, extraNear)
+            () => nearBound(row), undefined, extraNear, row.sdkTextPair === true)
           if (ok) for (const r of speechRows) shown.add(r.id)
           return ok
         }
@@ -637,10 +639,13 @@ export function createGroupLink({ bot, owner, groupEnabled, peerEnabled, live, p
         const effectTools = Array.isArray(opts.effectTools) && opts.effectTools.length ? opts.effectTools : []
         const effectInvoke = typeof opts.effectInvoke === 'function' ? opts.effectInvoke : null
         const draft = await runTurn({ permit, view, complete: opts.complete, fitsRequest: opts.fitsRequest,
-          preparePluginRequest:visual || direct.some(row => row.callOnly) ? undefined : prepareAfterPluginWait(nativeWait, opts.preparePluginRequest),
+          // An advisory wait stop may already have invoked request callbacks.
+          // Continue the one original draft, not a second SDK request.
+          preparePluginRequest:visual || nativeWait?.advisoryStop || direct.some(row => row.callOnly) ? undefined : prepareAfterPluginWait(nativeWait, opts.preparePluginRequest),
            allowStructuredResult:typeof dispatchStructured==='function',
           ...(effectTools.length && effectInvoke ? { effectTools, effectInvoke } : {}),
-          reserveCall, limits: { outputTokens: opts.outputTokens, maxCalls: effectTools.length && effectInvoke ? 2 : 1, maxReads: 0 } })
+          reserveCall, reserveReplyToolCall:reserveBatch ? () => reserveBatch()?.consume() === true : reserveCall,
+           limits: { outputTokens: opts.outputTokens, maxCalls: effectTools.length && effectInvoke ? 2 : 1, maxReads: 0 } })
         if (draft.kind !== 'draft') { report({ reason: draft.reason, calls: draft.calls }); return }
         const current = () => permit.current() && pluginDraftCurrent(draft) && draft.refs.every(ref => permit.verify(ref, permit.frame))
         const typed=structuredPluginDraft(draft)
@@ -745,7 +750,8 @@ export function createGroupLink({ bot, owner, groupEnabled, peerEnabled, live, p
             const closure = [...deps], replies = received.map(row => row.proof)
             if (textComplete()) notifyPluginDelivered(draft, replies.map(row => ({ receiptId:row.id, text:row.text, at:row.at })),
               parts.length, () => contextRetained() && safeIds(room, closure))
-            const exchange = { inputs: direct, replies, deps: closure, expiresAt: now() + WINDOW, partial: !complete }
+            const exchange = { inputs: direct, replies, deps: closure, expiresAt: now() + WINDOW, partial: !complete,
+              sdkTextPair: textComplete() && !hasMention && draft.calls === 1 && draft.reads === 0 && !draft.closing && !draft.fallback }
             state.near.push(exchange)
             if (state.near.length > MAX_RECENT_TURNS) state.near.shift()
             const exchangeCurrent = () => contextRetained() && state.near.includes(exchange) && exchange.expiresAt > now() && safeIds(room, closure)

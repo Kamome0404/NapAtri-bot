@@ -99,6 +99,13 @@ export function modelBase(value) {
     return u.href.replace(/\/+$/u, '')
   } catch { return '' }
 }
+// Shared by the existing cold-start resource port and the verified runtime.
+// Platform identity must not decide or copy these operator-owned settings.
+export function portableModelSettings(llm, env = process.env) {
+  const baseUrl = modelBase(llm?.baseUrl)
+  return { ...llm, baseUrl, apiKey: String(llm?.apiKey || env.BOT_LLM_API_KEY || 'local').trim(),
+    ...(baseUrl === 'https://api.deepseek.com' && llm?.model === 'deepseek-flash' ? { reasoningEffort: 'low' } : {}) }
+}
 export function gatewayUrl(value) {
   try {
     const u = new URL(String(value || '').trim())
@@ -244,8 +251,9 @@ export function preparedRelease(home, config, env = process.env, verifiedBot) {
     const generic = readJson(join(home,'config.portable.example.json'))
     config = applyAtoriDefaults(config,table.metadata.preset,generic)
   }
-  const p = installStatePaths(home, i), base = modelBase(config.llm.baseUrl), gateway = gatewayUrl(config.napcat.wsUrl)
-  const native = base === 'https://api.deepseek.com' && config.llm.model === 'deepseek-flash'
+  const llm = portableModelSettings(config.llm,env)
+  const p = installStatePaths(home, i), base = llm.baseUrl, gateway = gatewayUrl(config.napcat.wsUrl)
+  const native = base === 'https://api.deepseek.com' && llm.model === 'deepseek-flash'
   const settings = Object.freeze({ ...i, allowedGroups: Object.freeze(groupIds(i.allowedGroups)) })
   const policy = readReleaseRosterPolicy(p, settings, raw.botUid === verifiedBot ? config : {})
   // This switch only enables the entry. It must never change per-peer consent or stored records.
@@ -262,7 +270,7 @@ export function preparedRelease(home, config, env = process.env, verifiedBot) {
   const cfg = {
     ...config, installation: settings, owners: i.ownerUid ? [i.ownerUid] : [],
     napcat: { ...config.napcat, wsUrl: gateway },
-    llm: { ...config.llm, baseUrl: base, apiKey: String(config.llm.apiKey || env.BOT_LLM_API_KEY || 'local').trim(), ...(native ? { reasoningEffort: 'low' } : {}) },
+    llm,
     groups: { ...config.groups, allow: [...settings.allowedGroups], muted:policy.groups },
     friends: { ...config.friends, muted:policy.friends },
     reply: { ...config.reply, private: i.privateScope !== 'off', privateFriendsOnly: true, groupIds: [], contextOnStart: 0 },

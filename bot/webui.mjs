@@ -50,6 +50,17 @@ const napcatShell = () => {
   } catch {}
   return ''
 }
+// 2026-12-08：NapCat 自己的 fileLog 不一定会落盘，日志面板回退到启动器输出。
+function launcherLogLines(dir, max = 200) {
+  for (const file of [join(dir, '..', 'napatri-launcher.log'), join(dir, 'napatri-launcher.log')]) {
+    try {
+      const raw = readFileSync(file, 'utf8').replace(/\u001b\[[0-9;]*m/gu, '')
+      const lines = raw.split(/\r?\n/).map(line => line.replace(/\s+$/u, '')).filter(line => line.trim() && !/[▄█]/u.test(line)).slice(-max)
+      if (lines.length) return lines
+    } catch {}
+  }
+  return []
+}
 const ASTR_LIMITS = join(HERE, 'data', 'astrbot-compat', 'limits.json')
 const ASTR_LIMIT_DEFAULTS = Object.freeze({ eventSend: false, backgroundSend: true, commandSend: true, noticeSend: true })
 function readAstrLimits() {
@@ -760,7 +771,7 @@ const server = createServer(async (req, res) => {
     if (p.startsWith('/api/astrbot/')) {
       if (!astrBotConsole) return json(res,404,{ok:false,msg:'仅 NapAtri 便携版提供插件组件。'})
       const action=p.slice('/api/astrbot/'.length)
-      const reads=['status','plugins','market','view-entry'], writes=['start','stop','install','enable','config']
+      const reads=['status','plugins','market','view-entry'], writes=['start','stop','install','enable','config','retry-failed','restart-retry']
       if (!(reads.includes(action) || writes.includes(action))) return json(res,404,{ok:false,msg:'未知的插件入口。'})
       if (req.method !== (reads.includes(action)?'GET':'POST')) return json(res,405,{ok:false,msg:'请求方式不正确。'})
       if (req.method==='POST' && !String(req.headers['content-type']||'').startsWith('application/json'))
@@ -957,16 +968,22 @@ const server = createServer(async (req, res) => {
     if (p === '/api/napcat/log' && req.method === 'GET') {
       const dir = napcatShell()
       if (!dir) return json(res, 200, { ok: false, lines: [], msg: '没找到 NapCat 目录' })
+      const want = Math.max(20, Math.min(500, Math.trunc(Number(u.searchParams.get('lines')) || 200)))
       try {
         const logsDir = join(dir, 'logs')
-        const files = readdirSync(logsDir).filter(f => f.endsWith('.log')).sort()
-        const newest = files[files.length - 1]
-        if (!newest) return json(res, 200, { ok: true, file: '', lines: [], msg: '还没有日志' })
-        const want = Math.max(20, Math.min(500, Math.trunc(Number(u.searchParams.get('lines')) || 200)))
-        const raw = readFileSync(join(logsDir, newest), 'utf8').replace(/\u001b\[[0-9;]*m/gu, '')
-        const lines = raw.split(/\r?\n/).filter(l => l.trim() && !l.includes('[debug]')).slice(-want)
-        return json(res, 200, { ok: true, file: newest, lines })
-      } catch (e) { return json(res, 200, { ok: false, lines: [], msg: String(e?.message || e).slice(0, 120) }) }
+        // 2026-12-08：原实现直接 readdirSync，目录还没建时把 Node 的 ENOENT 原文丢给页面。
+        if (existsSync(logsDir)) {
+          const newest = readdirSync(logsDir).filter(f => f.endsWith('.log')).sort().pop()
+          if (newest) {
+            const raw = readFileSync(join(logsDir, newest), 'utf8').replace(/\u001b\[[0-9;]*m/gu, '')
+            const lines = raw.split(/\r?\n/).filter(l => l.trim() && !l.includes('[debug]')).slice(-want)
+            return json(res, 200, { ok: true, file: newest, lines })
+          }
+        }
+        const boot = launcherLogLines(dir, want)
+        if (boot.length) return json(res, 200, { ok: true, file: '启动输出', lines: boot })
+        return json(res, 200, { ok: false, lines: [], msg: '还没有日志（NapCat 启动后才会写）' })
+      } catch (e) { return json(res, 200, { ok: false, lines: [], msg: '读取日志失败：' + String(e?.code || '未知错误') }) }
     }
 
     /* ---- 视觉模型切换 ---- */
@@ -1968,7 +1985,7 @@ const PAGE = String.raw`<!doctype html>
       <h2>选择角色</h2><p class="muted" id="rp-active">待读取</p>
       <div class="row"><select id="rp-list" aria-label="角色库" style="max-width:230px" onchange="rolePick(this.value)"></select><button type="button" class="ghost" onclick="readSelectedRole()">查看所选角色</button>
         <button type="button" class="act" onclick="applySelectedRole()">选为当前角色</button></div>
-      <p class="note">完整版亚托莉按原方案加载，自建目录也可按规则加载。切换前先停止机器人；不会继承别的角色数据或授权。</p>
+      <p class="note">完整版亚托莉按原方案加载，自建目录也可按规则加载。切换随时可保存，重启机器人后生效；不会继承别的角色数据或授权。</p>
     </article>
     <p class="note" data-source-only>这里可以生成与试写 NapAtri 的角色草稿，不会替换现用亚托莉的人设。</p>
     <div class="role-grid">
@@ -2015,7 +2032,7 @@ const PAGE = String.raw`<!doctype html>
         <button class="act" type="button" id="qq-select" onclick="chooseQqConnection()" disabled>设为当前接入</button>
         <button class="ghost" type="button" onclick="newQqProfile('official')">添加 QQ 官方机器人</button>
         <button class="ghost" type="button" onclick="newQqProfile('onebot')">添加 NapCat / LLOneBot</button></div>
-      <p class="note">切换或修改前先停止当前连接，不强关你的 QQ。官方应用的 OpenID 与 OneBot 的个人账号、群好友和记忆互不继承。</p>
+      <p class="note">切换或修改随时可保存，重启机器人后生效，不强关你的 QQ。官方应用的 OpenID 与 OneBot 的个人账号、群好友和记忆互不继承。</p>
       <fieldset class="field-set" id="qq-editor" disabled><div class="fields">
         <label class="field"><span>接入名称</span><input id="qq-label" maxlength="50"></label>
         <label class="field"><span>接入类型</span><select id="qq-kind" onchange="renderQqEditor()"><option value="onebot">OneBot v11</option><option value="official">QQ 官方机器人（出站 WebSocket）</option></select></label>
@@ -2309,10 +2326,15 @@ const PAGE = String.raw`<!doctype html>
       <div class="ast-heading"><div><span class="eyebrow">EXTENSIONS · ASTRBOT</span><h2>插件工作台</h2></div><span class="pill" id="ast-host-state">正在检查</span></div>
       <p class="muted">使用 AstrBot 原版组件、原生页面与插件配置。已发现的文字指令沿原回复链转接；普通消息、模型钩子和平台接口仍以实际兼容进度为准，不把加载成功当作功能验收。</p>
       <label class="field" style="max-width:360px;margin:8px 0"><span>pip 下载源</span><select id="ast-pip-source" aria-label="pip 下载源"><option value="https://pypi.tuna.tsinghua.edu.cn/simple">清华镜像（推荐）</option><option value="https://repo.huaweicloud.com/repository/pypi/simple">华为云镜像</option><option value="https://pypi.org/simple">官方 PyPI（海外）</option></select><small class="muted">首次安装组件时使用；默认国内镜像更快。</small></label>
+      <p class="muted" id="ast-space">首次安装约占 600 MB（依赖本体），安装期间另需几百 MB 临时文件；两者都写在 NapAtri 安装目录所在的盘，临时文件装完自动清理，不占系统盘（除非 NapAtri 就装在系统盘）。</p>
       <p id="ast-note" class="note" role="status" aria-live="polite"></p>
       <div class="ast-progress" id="ast-progress" hidden>
         <div class="ast-progress-track"><div class="ast-progress-bar"><div class="ast-progress-fill" id="ast-progress-fill"></div></div><span class="ast-progress-pct" id="ast-progress-pct"></span></div>
         <p class="ast-progress-text" id="ast-progress-text"></p>
+      </div>
+      <div class="ast-progress" id="ast-plugin-progress" hidden>
+        <div class="ast-progress-track"><div class="ast-progress-bar"><div class="ast-progress-fill indeterminate" id="ast-plugin-progress-fill"></div></div><span class="ast-progress-pct" id="ast-plugin-progress-pct"></span></div>
+        <p class="ast-progress-text" id="ast-plugin-progress-text"></p>
       </div>
       <div class="row"><button type="button" class="act" id="ast-start">启动或安装组件</button><button type="button" class="ghost" id="ast-stop" disabled>停止组件</button><button type="button" class="ghost" id="ast-refresh">刷新状态</button><a class="tertiary" href="https://cloud.astrbot.app/" rel="noreferrer" target="_blank">AstrBot 官方目录 ↗</a></div>
     </article>
@@ -2344,7 +2366,7 @@ const PAGE = String.raw`<!doctype html>
     </article>
     <article class="card"><div class="ast-heading"><h2>社区市场</h2><span class="muted">AstrBot 官方收录 · 不代表已兼容</span></div>
       <form id="ast-search" class="row"><input id="ast-query" placeholder="名称、用途或作者" aria-label="搜索市场插件" maxlength="100"><button type="submit" class="act">搜索</button><button type="button" class="ghost" id="ast-market-refresh">更新目录</button></form>
-      <div id="ast-market" class="ast-list" aria-live="polite"></div><div class="row" id="ast-paging" hidden><button type="button" class="ghost" id="ast-prev">上一页</button><span class="muted" id="ast-page"></span><button type="button" class="ghost" id="ast-next">下一页</button></div>
+      <p class="muted" id="ast-market-state" role="status" aria-live="polite"></p><div id="ast-market" class="ast-list" aria-live="polite"></div><div class="row" id="ast-paging" hidden><button type="button" class="ghost" id="ast-prev">上一页</button><span class="muted" id="ast-page"></span><button type="button" class="ghost" id="ast-next">下一页</button></div>
       <details class="ast-direct"><summary>从 GitHub 安装</summary><form id="ast-repo-form" class="row"><input id="ast-repo" type="url" placeholder="https://github.com/作者/仓库" aria-label="插件仓库" maxlength="220" required><button type="submit" class="ghost">安装原版插件</button></form></details>
     </article>
   </section>
@@ -3285,9 +3307,26 @@ function noticePush(level, text, key){
 function notifyOnce(key, level, text){
   if (noticeActive[key]) return
   noticeActive[key] = true
+  // 2026-12-08：同一个问题只保留最新一条，别在列表里叠一摞。
+  noticeRows = noticeRows.filter(row => row.key !== key)
   noticePush(level, text, key)
 }
 function notifyClear(key){ noticeActive[key] = false }
+// 2026-12-08：问题解决时把对应通知整条移除（原来只清内存标记，行会永远留着）。
+function noticeResolve(key){
+  if (!key) return
+  const before = noticeRows.length
+  noticeActive[key] = false
+  noticeRows = noticeRows.filter(row => row.key !== key)
+  if (noticeRows.length !== before) { noticeSave(); renderNotices() }
+}
+// 事件类（日志扫描）通知没有 key，按时间过期，避免无限积攒。
+const NOTICE_EVENT_TTL = 30 * 60 * 1000
+function noticeSweep(){
+  const at = Date.now(), before = noticeRows.length
+  noticeRows = noticeRows.filter(row => row.key || at - Number(row.at || 0) < NOTICE_EVENT_TTL)
+  if (noticeRows.length !== before) { noticeSave(); renderNotices() }
+}
 function toggleNotices(force){
   const panel = $('#notice-panel'), button = $('#notice-btn')
   if (!panel) return
@@ -3299,22 +3338,23 @@ function markNoticesRead(){ noticeRows = noticeRows.map(row => ({ ...row, read: 
 function clearNotices(){ noticeRows = []; noticeActive = Object.create(null); noticeSave(); renderNotices() }
 function observeNotices(st){
   if (!st) return
+  noticeSweep()
   if (st.running === false) notifyOnce('proc', 'error', '机器人进程没有运行：到「运行状态」启动，或查看日志里的启动错误。')
-  else notifyClear('proc')
+  else noticeResolve('proc')
   if (st.control === false) notifyOnce('control', 'warn', '控制 API 没有响应' + (st.issue ? '：' + st.issue : '') + '。')
-  else notifyClear('control')
+  else noticeResolve('control')
   if (st.control && st.connected !== true) notifyOnce('qq', 'warn', 'QQ / OneBot 未连接' + (st.lastError ? '：' + st.lastError : '') + '。')
-  else if (noticeActive.qq) { notifyClear('qq'); noticePush('info', 'QQ / OneBot 已重新连接。', 'qq-ok') }
+  else if (noticeActive.qq) { noticeResolve('qq'); noticePush('info', 'QQ / OneBot 已重新连接。', 'qq-ok') }
   const rt = st.runtime || {}
   if (rt.eventMemory === 'protected') notifyOnce('gap', 'warn', '检测到记忆断档（gap）：事件记忆被保护、暂不写入。到「权限 → 断档检查」手动恢复。')
   else if (rt.eventMemory === 'not_authorized') notifyOnce('gap', 'info', '事件记忆还没有授权：到「权限 → 记忆授权」开启。')
-  else notifyClear('gap')
+  else noticeResolve('gap')
   if (rt.emotion === 'unavailable' || rt.hippocampus === 'unavailable') notifyOnce('memory', 'error', '情绪线索或海马体不可用，检查模型接口和本机数据库。')
-  else notifyClear('memory')
+  else noticeResolve('memory')
   if (st.sourceMatch === false) notifyOnce('source', 'error', '机器人进程没有加载当前主入口（可能还在跑旧代码），重启后生效。')
-  else notifyClear('source')
+  else noticeResolve('source')
   if (st.configMatch === false) notifyOnce('config', 'warn', '运行中的配置和磁盘不一致，重启后才会加载新配置。')
-  else notifyClear('config')
+  else noticeResolve('config')
 }
 const NOTICE_LOG_RULES = /发送失败|发送超时|回执失败|发送未确认|\[错误\]|\[异常\]|异常：|失败：|断联|掉线|离线|ECONNREFUSED|ETIMEDOUT|EPIPE|TimeoutError|未连接|不可用/u
 async function scanNoticeLogs(){
@@ -3326,7 +3366,9 @@ async function scanNoticeLogs(){
       const text = String(line)
       if (!NOTICE_LOG_RULES.test(text)) continue
       if (/已连接|连接成功|已恢复|重连成功/u.test(text) && !/失败|错误|异常|断|掉线|超时/u.test(text)) continue
-      const hash = text.slice(0, 160)
+      // 2026-12-08：去掉时间戳和等级标签再算指纹，同一条错误不再反复堆。
+      const hash = text.replace(/^\s*\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}(?:\.\d+)?\s*/u, '')
+        .replace(/^(?:\[[^\]]{1,24}\]\s*)+/u, '').slice(0, 160)
       if (noticeLogSeen.has(hash)) continue
       noticeLogSeen.add(hash); added = true
       noticePush('error', '日志：' + text.slice(0, 200))
@@ -3342,7 +3384,7 @@ async function checkLauncherNotice(){
     const r = await get('/api/install', 8000)
     const launcher = r?.qq?.launcher
     if (!r.ok || !launcher?.available) return
-    if (launcher.running) notifyClear('launcher')
+    if (launcher.running) noticeResolve('launcher')
     else notifyOnce('launcher', 'warn', 'NapCat 登录器没有在运行（' + (launcher.entry || 'NapCat') + '）。到「连接器 → QQ 接入」启动登录器。')
   } catch {}
 }
@@ -3768,7 +3810,7 @@ async function loadSceneGrant(){
 async function setEventMemoryEnabled(on){
   const line = $('#scene-grant-state')
   if (eventMemorySettingBusy) return
-  if (!await confirmAction((on ? '开启' : '关闭') + '事件记忆？需停止机器人后保存，下次启动生效。不会删除历史或改变原有同意。')) return
+  if (!await confirmAction((on ? '开启' : '关闭') + '事件记忆？保存后重启机器人时生效。不会删除历史或改变原有同意。')) return
   eventMemorySettingBusy = true
   line.textContent = '正在保存…'
   try {
@@ -3784,11 +3826,6 @@ async function setEventMemoryEnabled(on){
 }
 async function setOperatorConsent(on){
   const line = $('#scene-grant-state'), box = $('#scene-operator-consent')
-  if (STATE?.running === true) {
-    if (box) box.checked = !on
-    line.textContent = '先停止机器人，再保存统一授权。'
-    return
-  }
   if (!await confirmAction((on ? '开启' : '关闭') + '统一授权？' + (on
     ? '\n\n开启后：情绪、海马体、你和所有联系人的私聊事件记忆都由你这一次授权覆盖；联系人发「撤回事件记忆同意」可单独退出。'
     : '\n\n关闭后不再自动授权，已有记录保留。'))) { if (box) box.checked = !on; return }
@@ -3804,11 +3841,6 @@ async function setOperatorConsent(on){
 }
 async function setGroupMemory(on){
   const line = $('#scene-grant-state'), box = $('#scene-group-memory')
-  if (STATE?.running === true) {
-    if (box) box.checked = !on
-    line.textContent = '先停止机器人，再保存群记忆开关。'
-    return
-  }
   if (!await confirmAction((on ? '开启' : '关闭') + '群记忆？' + (on
     ? '\n\n只对已允许回复、未静音的群生效；群成员第一次说话时自动按 (群, 成员) 授权，成员发「撤回群记忆同意」可单独退出且永久生效。'
     : '\n\n关闭后不再自动授权群记忆，已有记录保留。'))) { if (box) box.checked = !on; return }
@@ -3886,7 +3918,7 @@ async function restartNapcat(){
   const st = $('#napcat-status'), button = $('#napcat-restart')
   const p = qqCurrent?.()
   if (!p || p.launcher !== 'napcat') return toast('当前接入不是本机 NapCat，不能在这里重启。')
-  if (!await confirmAction('重启 NapCat？\n\n会退出当前 NapCat 登录并生成新二维码，需要重新扫码；不会关闭普通 QQ。')) return
+  if (!await confirmAction('重启 NapCat？\n\n会退出当前 NapCat 登录；有保存的登录态会自动登录，否则生成新二维码。不会关闭普通 QQ。')) return
   if (button) button.disabled = true
   if (st) st.textContent = '正在重启 NapCat，等待新二维码…'
   try {
@@ -3896,7 +3928,7 @@ async function restartNapcat(){
     const img = $('#napcat-qr'); if (img) img.removeAttribute('src')
     await new Promise(resolve => setTimeout(resolve, 3500))
     await refreshNapcat()
-    if (st) st.textContent = 'NapCat 已重启；请等新二维码出现后重新扫码。'
+    if (st) st.textContent = 'NapCat 已重启；若没自动登录，等新二维码出现后重新扫码。'
   } catch (e) {
     if (st) st.textContent = '重启 NapCat 失败：' + e.message
   } finally { if (button) button.disabled = false }
@@ -4250,14 +4282,35 @@ async function pickQqFolder(){
 async function launchQqClient(){
   const p=qqCurrent(), msg=$('#qq-run-result')
   if (!p || qqRunBusy || !await confirmAction('启动你确认的本机登录器？不提权，也不会强关其他 QQ。\n'+p.launcherPath)) return
-  qqRunBusy=true; renderQqRuntime(); msg.textContent='正在拉起…'
+  qqRunBusy=true; renderQqRuntime(); msg.textContent='正在拉起…（会等 QQ 真的起来再报结果）'
   try {
-    const r=await send(qqApi+'launch',{id:p.id,version:installView.version,confirmed:true},15000)
+    const since=Date.now()-5000
+    const r=await send(qqApi+'launch',{id:p.id,version:installView.version,confirmed:true},30000)
     if (!r.ok) throw Error(reason(r))
     if (r.status && qqCurrent()?.id===p.id) installView.qq.launcher = r.status
-    msg.textContent=r.msg
+    // 2026-12-08：拉起来后自动等二维码；带 -QuickLogin 时只会短暂等一下，防止登录态失效时干等。
+    if (r.status?.quickLogin) {
+      msg.textContent='已拉起登录器，正在用保存的登录态登录…'
+      if (await waitNapcatQr(3, since)) msg.textContent='免扫码没成功，已生成新二维码，请扫下面那张。'
+      else msg.textContent='登录器已拉起（用保存的登录态免扫码）。'
+    } else {
+      msg.textContent=(r.msg||'已拉起登录器。')+' 正在等二维码…'
+      if (await waitNapcatQr(6, since)) msg.textContent='登录器已拉起；二维码已生成，用手机 QQ 扫下面那张。'
+      else msg.textContent='登录器已拉起；二维码还没出来，稍后点「刷新二维码与日志」。'
+    }
   } catch(e) { msg.textContent='无法拉起：'+e.message }
   finally { qqRunBusy=false; await refresh(); renderQqRuntime() }
+}
+async function waitNapcatQr(tries=6, since=0){
+  for (let i=0;i<tries;i++){
+    await new Promise(r=>setTimeout(r,1400))
+    try {
+      const qr=await get('/api/napcat/qr')
+      if (qr.image && Number(qr.mtime||0)>=since) { await refreshNapcat(); return true }
+    } catch {}
+  }
+  await refreshNapcat()
+  return false
 }
 async function showQqReverse(){
   const p=qqCurrent(), out=$('#qq-reverse-detail'); if(!p)return
@@ -4342,7 +4395,7 @@ async function saveKit(){
   if (!await confirmAction('保存这些账号和会话范围？不会立刻启动或联系 QQ。')) return
   try {
     const r = await send('/api/install/gateway', body, 11500)
-    if (!r.ok) throw Error(reason(r)); setupView(r,true); await loadCfg(true); msg.textContent = '已保存；没有启动机器人。'
+    if (!r.ok) throw Error(reason(r)); setupView(r,true); await loadCfg(true); msg.textContent = r.needsRestart ? '已保存；重启 NapAtri 后生效（当前连接不受影响）。' : '已保存；没有启动机器人。'
   } catch (e) { msg.textContent = '未保存：' + e.message }
 }
 

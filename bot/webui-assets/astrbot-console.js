@@ -19,6 +19,17 @@
   const base='/api/astrbot/'
   let ready=false, busy=false, everListed=false, lastHost='', statusSeq=0, page=0, total=0, query='', marketSeq=0, configId='', poll=null
   let activeView=null, viewSeq=0, limitsLoaded=false
+  // 2026-12-08：插件安装队列（AstrBot 一次只稳定处理一个安装，串行排队）。
+  let installQueue=[], installing=null, installStartedAt=0, installTimer=null
+  let installButtons=new Map()
+  let queueNoticeShown=false
+  // 2026-12-08：安装队列落盘，刷新/重开页面不会把选好的安装项弄丢。
+  const QUEUE_STORE='napatri.astrbot.queue.v1'
+  const saveQueue=()=>{ try{ localStorage.setItem(QUEUE_STORE, JSON.stringify(installQueue.slice(0,20))) }catch{} }
+  try{
+    const saved=JSON.parse(localStorage.getItem(QUEUE_STORE)||'[]')
+    if(Array.isArray(saved)) installQueue=saved.filter(j=>j&&j.body&&typeof j.label==='string').slice(0,20)
+  }catch{}
   const LIMIT_FIELDS=Object.freeze([
     ['eventSend','limit-event'],['backgroundSend','limit-background'],
     ['commandSend','limit-command'],['noticeSend','limit-notice'],
@@ -33,11 +44,11 @@
   function controls(){
     $('start').disabled=busy||ready||lastHost==='starting'
     $('stop').disabled=busy||!ready
-    for(const node of pane.querySelectorAll('form input,form select'))node.disabled=busy
     for(const node of pane.querySelectorAll('[data-ast-limit]'))node.disabled=busy
-    for(const node of pane.querySelectorAll('form button,#ast-config-save,#ast-prev,#ast-next,[data-ast-write],[data-ast-view-open]'))node.disabled=busy||!ready
-    $('prev').disabled ||= page===0
-    $('next').disabled ||= (page+1)*30>=total
+    for(const node of pane.querySelectorAll('#ast-config-save,[data-ast-write],[data-ast-view-open]'))node.disabled=busy||!ready
+    // 2026-12-08：安装/排队时不再锁搜索和翻页，可以随时浏览市场。
+    $('prev').disabled=!ready||page===0
+    $('next').disabled=!ready||(page+1)*30>=total
   }
   function paintLimits(limits){
     for(const [key,id] of LIMIT_FIELDS){
@@ -82,6 +93,84 @@
     pct.textContent=indeterminate?'':Math.round(percent)+'%'
     text.textContent=info.text||''
   }
+  /* 2026-12-08：插件安装队列 + 进度。安装期间不锁页面，可继续翻市场、连着加下一个。 */
+  function paintInstall(){
+    const wrap=$('plugin-progress'), text=$('plugin-progress-text'), pct=$('plugin-progress-pct')
+    const marketState=$('market-state')
+    if(!installing){
+      if(wrap)wrap.hidden=true
+      if(marketState)marketState.textContent=''
+      return
+    }
+    const secs=Math.max(0,Math.round((Date.now()-installStartedAt)/1000))
+    const line='正在安装「'+installing.label+'」· 已用 '+secs+' 秒'
+      +(installQueue.length?' · 队列还有 '+installQueue.length+' 个':'')
+    if(wrap){ wrap.hidden=false; if(text)text.textContent=line+'（安装期间可以继续浏览市场、加下一个）'; if(pct)pct.textContent=installQueue.length?String(installQueue.length):'' }
+    if(marketState)marketState.textContent=line
+  }
+  function markInstallButton(label, text){
+    const b=installButtons.get(label)
+    if(!b)return
+    b.textContent=text||'安装'
+    b.disabled=!!text
+  }
+  function startInstallClock(){
+    clearInterval(installTimer)
+    installTimer=setInterval(()=>{ if(installing)paintInstall() },1000)
+  }
+  async function pumpInstall(){
+    if(installing||!installQueue.length||!ready)return
+    const job=installQueue.shift()
+    saveQueue()
+    installing=job; installStartedAt=Date.now(); markInstallButton(job.label,'安装中…'); paintInstall(); startInstallClock()
+    let feedback=''
+    try{
+      const r=await json('install',job.body,185000)
+      feedback=r.msg||(r.ok?'操作已确认。':'操作没有完成。')
+      if(r.ok&&typeof window.NapAtriFeedback?.result==='function')window.NapAtriFeedback.result('add',r,200)
+    }catch{feedback='操作结果尚未确认，请刷新状态后再决定。'}
+    finally{
+      installing=null; clearInterval(installTimer); installTimer=null; markInstallButton(job.label,''); paintInstall(); saveQueue()
+      try{ await status({silent:true}); if(ready){ await inventory(); await market(page) } }catch{}
+      // The host confirms the target's registration. A market label (or a
+      // repository URL) is not the installed plugin's internal name.
+      note(feedback+(installQueue.length?' · 队列还剩 '+installQueue.length+' 个':''))
+      controls()
+      if(installQueue.length&&ready) void pumpInstall()
+    }
+  }
+  function enqueueInstall(body,label){
+    installQueue.push({body,label})
+    saveQueue()
+    markInstallButton(label,'排队中…')
+    paintInstall()
+    note('已加入安装队列：「'+label+'」（第 '+installQueue.length+' 个）。')
+    if(!ready){ note('组件没有在运行；安装队列会在组件启动后继续。'); return }
+    void pumpInstall()
+  }
+  async function retryFailedPlugins(){
+    if(busy||!ready||installing)return
+    busy=true;controls();note('正在重试加载失败的插件…')
+    try{
+      const r=await json('retry-failed',{},60000)
+      note(r.ok?(r.failed&&r.failed.length?'仍有失败：'+r.failed.join('、')+'。可以点「重启组件后重试」再试一次。':'失败插件已重新加载。'):(r.msg||'重试失败。'))
+      await inventory()
+    }catch{note('重试结果未确认，点「刷新状态」看看。')}
+    finally{busy=false;controls()}
+  }
+  async function restartRetryPlugins(){
+    if(busy||installing)return
+    if(installing||installQueue.length)return note('还有安装没完成，等它装完再重启组件，避免依赖装一半。')
+    if(!await confirmAction('重启插件组件？\n\n所有插件会短暂下线（约 5–10 秒），然后重新加载失败的插件。NapAtri 自己的 QQ 连接不受影响。'))return
+    busy=true;controls();note('正在重启组件并重新加载插件…')
+    try{
+      const r=await json('restart-retry',{},120000)
+      note(r.ok?'组件已重启，插件已重新加载。':(r.msg||'重启后仍未就绪，点「刷新状态」再看。'))
+      await status({silent:true})
+      if(ready)await inventory()
+    }catch{note('重启结果未确认，点「刷新状态」看看。')}
+    finally{busy=false;controls()}
+  }
   async function status({silent=false}={}){
     const seq=++statusSeq
     try {
@@ -101,6 +190,10 @@
       controls()
       if(!limitsLoaded)void loadLimits()
       if(ready && !everListed){everListed=true; await Promise.allSettled([inventory(),market(0)])}
+      if(ready && installQueue.length && !installing){
+        if(!queueNoticeShown){queueNoticeShown=true;note('已恢复 '+installQueue.length+' 个待安装项，正在继续…')}
+        void pumpInstall()
+      }
       if(!ready){
         everListed=false; $('installed').replaceChildren(el('p','组件启动后可以看已安装插件。','muted'))
         $('market').replaceChildren(el('p','启动组件即可在这里搜索。官方目录也可直接打开。','muted'))
@@ -290,13 +383,21 @@
         }
         return row
       })
-      for(const n of r.failed||[])rows.push(el('p',n+' · AstrBot 加载失败，详情见本机组件日志。','note warning'))
+      for(const n of r.failed||[]){
+        const line=el('p',null,'note warning')
+        line.append(el('span',n+' · AstrBot 加载失败。'))
+        const retry=button('重试加载',()=>retryFailedPlugins());retry.dataset.astWrite=''
+        const deep=button('重启组件后重试',()=>restartRetryPlugins());deep.dataset.astWrite=''
+        line.append(' ',retry,' ',deep)
+        rows.push(line)
+      }
       out.replaceChildren(...(rows.length?rows:[el('p','还没有社区插件。可在下方市场搜索并安装。','muted')]))
     } catch(e){out.replaceChildren(el('p','读取失败：'+e.message,'note warning'))}
   }
   async function market(next,refresh=false){
     if(!ready)return
     const seq=++marketSeq; page=next
+    installButtons=new Map()
     const out=$('market'); out.replaceChildren(el('p','正在读取 AstrBot 官方目录…','muted'))
     try{
       const r=await json('market?'+new URLSearchParams({q:query,page:String(page),refresh:refresh?1:0}),undefined,21000)
@@ -313,6 +414,7 @@
           const source=el('a','源码 ↗','tertiary');source.href=p.repo;source.target='_blank';source.rel='noreferrer';acts.append(source)
         }
         const install=button('安装',()=>confirmInstall({id:p.id},p.name),true);install.dataset.astWrite='';acts.append(install)
+        installButtons.set(p.name,install)
         return row
       })
       if(r.cached)rows.unshift(el('p','显示上次取得的官方目录；可点「更新目录」。','muted'))
@@ -342,9 +444,9 @@
     finally{busy=false;controls();note(feedback);if(action==='start'&&!ready&&!pane.hidden){clearTimeout(poll);poll=setTimeout(()=>status(),1400)}}
   }
   async function confirmInstall(body,label){
-    if(!ready||busy)return
+    if(!ready)return
     if(!await confirmAction('安装「'+label+'」？\n\n将使用原版仓库的 Python 代码与依赖。请只安装信任的插件；收录不等于已兼容。'))return
-    return mutate('install',body)
+    enqueueInstall(body,label)
   }
   async function openConfig(p){
     if(busy||!ready)return
@@ -367,7 +469,7 @@
   $('refresh').onclick=async()=>{await status();if(ready)await inventory()}
   try{const saved=localStorage.getItem('napatri.astrbot.pip');if(saved&&[...$('pip-source').options].some(o=>o.value===saved))$('pip-source').value=saved}catch{}
   $('pip-source').onchange=()=>{try{localStorage.setItem('napatri.astrbot.pip',$('pip-source').value)}catch{}}
-  $('search').onsubmit=e=>{e.preventDefault();if(!ready){note('先启动 AstrBot 插件组件，再搜索市场。');return}query=$('query').value.trim();if(!busy)return market(0)}
+  $('search').onsubmit=e=>{e.preventDefault();if(!ready){note('先启动 AstrBot 插件组件，再搜索市场。');return}query=$('query').value.trim();void market(0)}
   $('repo-form').onsubmit=e=>{e.preventDefault();if(!ready){note('先启动 AstrBot 插件组件，再安装插件。');return}const repo=$('repo').value.trim();if(repo)return confirmInstall({repo},repo)}
   $('market-refresh').onclick=()=>market(0,true)
   $('prev').onclick=()=>market(page-1); $('next').onclick=()=>market(page+1)
@@ -375,4 +477,7 @@
   window.NapAtriAstrBot=Object.freeze({enter:status})
   void loadLimits()
   if(!pane.hidden)void status()
+  // 2026-12-08：上次没装完的队列（存在 localStorage）在页面加载时自动续装，
+  // 哪怕用户当前不在插件页，也不会“选好的安装项凭空消失”。
+  else if(installQueue.length)void status({silent:true})
 })()

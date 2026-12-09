@@ -6,14 +6,15 @@ import { fileURLToPath } from 'node:url'
 import { EventEmitter, once } from 'node:events'
 import { createNativeRuntimeLink, projectNativeIngressPacket } from '../../bot/lib/portable-astrbot-runtime.mjs'
 import { observedReadWitness, planScopedRead, projectScopedRead } from '../../bot/lib/portable-astrbot-reads.mjs'
-import { planNativeCommandSend, planConfiguredSessionSend, confirmedNativeSend, permittedCommandCrossGroup } from '../../bot/lib/portable-astrbot-send.mjs'
+import { COMMAND_FILE_PROTOCOL, planNativeCommandSend, planNativeFileUpload, confirmedNativeFileUpload,
+  planConfiguredSessionSend, confirmedNativeSend, permittedCommandCrossGroup } from '../../bot/lib/portable-astrbot-send.mjs'
 import { CONFIGURED_SESSION_PROTOCOL, createConfiguredSessionLane } from '../../bot/lib/portable-astrbot-bg-send.mjs'
 import { OBSERVED_MEDIA_ACTION, qqAttachmentUrl, readObservedMedia } from '../../bot/lib/portable-astrbot-inbound.mjs'
 import { createRichReplyStage } from '../../bot/lib/portable-astrbot-rich-reply.mjs'
 import { prepareRuntimeText, runTurn, pluginDraftCurrent, notifyPluginDelivered } from '../../bot/lib/atori-runtime/turn.mjs'
 import { createLegacyLink, prepareAfterPluginWait } from '../../bot/lib/atori-runtime/legacy-link.mjs'
 import { createGroupLink } from '../../bot/lib/atori-runtime/group-link.mjs'
-import { astrBotViewRequestKind, createAstrBotBridge, readAstrCommand } from '../../bot/lib/portable-astrbot.mjs'
+import { astrBotViewRequestKind, createAstrBotBridge, preservesNamedReply, readAstrCommand } from '../../bot/lib/portable-astrbot.mjs'
 
 const here=dirname(fileURLToPath(import.meta.url))
 const bot='10001', uid='10002', gid='12001'
@@ -36,6 +37,33 @@ function fixture(t, handler, {online=true}={}){
   const run=(p=packet(),current=()=>true)=>bridge.run({packet:p,text:readAstrCommand(p,bot),role:'atori',bot,secret:'test-controller-secret',current,send:async x=>{replies.push(x)}})
   return {run,replies,requests}
 }
+
+test('a proved group name call owns the original reply, not a new or unaddressed send',()=>{
+  function member(id, reason, content){
+    const proof={recipient:'bot',action:'reply',reasonCode:reason,evidenceIds:[id]}
+    return {...packet(id,[text(content)]),message_type:'group',group_id:gid,
+      _p3Claimed:true,_p3Decision:proof,_groupReaderDecision:proof}
+  }
+  const first=member('20011','direct_vocative','亚托莉，你在吗'), follow=member('20012','pending_followup','就问一句'),
+    unaddressed=member('20013','no_anchor','平常说话')
+  const live=()=>true
+  const request={stopped:true,stopPhase:'request',current:live}
+  const waiting={...request,stopPhase:'wait',memberIds:['20011','20012']}
+  assert.equal(preservesNamedReply(request,[first],live),true)
+  assert.equal(preservesNamedReply(waiting,[first,follow],live),true)
+  for(const [result, packets, source] of [
+    [request,[first],()=>false], [{...request,current:()=>false},[first],live],
+    [{...request,stopPhase:'entry'},[first],live], [{...request,stopPhase:'response'},[first],live],
+    [{...request,stopPhase:undefined},[first],live], [waiting,[first],live], [waiting,[follow,first],live],
+    [request,[follow],live], [request,[unaddressed],live],
+    [request,[{...first,_p3Claimed:false}],live],
+    [request,[{...first,_groupReaderDecision:{...first._groupReaderDecision,recipient:'other'}}],live],
+    [request,[{...first,_groupReaderDecision:{...first._groupReaderDecision,evidenceIds:['20014']}}],live],
+    [request,[{...first,message:[{type:'at',data:{qq:bot}},...first.message]}],live],
+    [request,[{...first,message:[text('/亚托莉你在吗')]}],live],
+    [request,[first,{...follow,group_id:'12002'}],live], [request,[{...first,message_type:'private'}],live],
+  ]) assert.equal(preservesNamedReply(result,packets,source),false)
+})
 
 test('only exact original text or text plus the bot mention is admitted',()=>{
   assert.equal(readAstrCommand(packet(),bot),'/morse .-')
@@ -315,7 +343,7 @@ test('a newer private message prevents the stale waiting overlay from replacing 
   assert.ok(!seen.at(-1).content.includes('只能属于此前快照的句子'))
 })
 
-test('live wait transport sends a short proof for the new packet; the returned membership cannot be forged by an unrelated packet', {timeout:4000}, async t=>{
+for(const sdkWaiter of [false,true])test('live wait keeps only the original follow-up proof and rejects forged membership: '+sdkWaiter, {timeout:4000}, async t=>{
   class LocalSocket extends EventEmitter {
     readyState=1
     send(text,done){const frame=JSON.parse(text);done();this.emit(frame.kind,frame)}
@@ -331,7 +359,8 @@ test('live wait transport sends a short proof for the new packet; the returned m
   const bridge=createAstrBotBridge(home,{fetcher:async(url,options)=>{
     const path=new URL(url).pathname, body=options.body&&JSON.parse(options.body)
     if(path==='/status')return Response.json({ok:true,protocol:capability.protocol,version:capability.version,instance:capability.instance,commands:[],
-      nativeRuntime:{protocol:'napatri-runtime-v1',textWindow:{protocol:'napatri-plain-wait-v1',followupProtocol:'napatri-wait-followup-v1',sourceKinds:['private','group']}}})
+      nativeRuntime:{protocol:'napatri-runtime-v1',textWindow:{protocol:'napatri-plain-wait-v1',followupProtocol:'napatri-wait-followup-v1',sourceKinds:['private','group'],
+         ...(sdkWaiter?{sessionWaiterProtocol:'napatri-sdk-session-waiter-v1'}:{})}}})
     if(path==='/runtime/plain-wait'){begins.resolve(body);return transportComplete.promise}
     if(path==='/runtime/plain-wait-append'){
       joins.push(body)
@@ -357,15 +386,33 @@ test('live wait transport sends a short proof for the new packet; the returned m
   const started=bridge.plainWait({packets:[first],current:()=>true,signal:new AbortController().signal,attachFollow:fn=>{open=fn}})
   const launch=await begins.promise
   assert.equal(launch.liveFollowups,true);assert.equal(typeof open,'function')
+  assert.equal(launch.sdkSessionWaiter,sdkWaiter?true:undefined)
   assert.equal(await open(unrelated,1),false)
   assert.equal(await open(second,1),true)
   assert.equal(await open(second,2),false)
   assert.equal(joins.length,1);assert.equal(joins[0].nonce,launch.nonce)
   assert.equal(joins[0].member.packet.message_id,'21012')
   assert.notEqual(joins[0].member.waitScope,launch.members[0].waitScope)
+  const later=joins[0].member,original=launch.members[0]
+  const witness=row=>[row.readScope,...['message_type','self_id','user_id','group_id','message_id'].map(key=>String(row.packet[key]??''))]
+  async function probe(id,scope,purpose,mediaIdentity){
+    const reply=once(socket,'onebot_retention_result')
+    socket.feed({kind:'onebot_retention_probe',lease,id:id.repeat(32),source:scope,purpose,mediaIdentity})
+    return (await reply)[0].allowed
+  }
+  if(sdkWaiter){
+    assert.notEqual(later.waiterScope,later.waitScope)
+    assert.equal(await probe('1',original.waiterScope,'sdk-waiter',witness(original)),false) // never admitted
+    assert.equal(await probe('2',later.waitScope,'waiting'),true)
+    assert.equal(await probe('3',later.waiterScope,'waiting'),false)
+    assert.equal(await probe('4',later.waiterScope,'sdk-waiter',witness(original)),false)
+    assert.equal(await probe('5',later.waiterScope,'sdk-waiter',witness(later)),true)
+    assert.equal(await probe('5',later.waiterScope,'sdk-waiter',witness(later)),false)
+  }else assert.equal(later.waiterScope,undefined)
   transportComplete.resolve(Response.json({ok:true,nonce:launch.nonce,state:'ready',memberIds:['21011','21013'],members:2,
     ticket:'a'.repeat(32),patch:{system:'',before:[],after:['不属于本等待窗']},followups:1}))
   assert.equal(await started,null)
+  if(sdkWaiter)assert.equal(await probe('7',later.waiterScope,'sdk-waiter',witness(later)),false)
 })
 
 test('plain decoration affects the send draft but not the source for confirmed terminal callbacks',async t=>{
@@ -447,6 +494,68 @@ test('terminal plugin observation requires every actual text part and consumes t
   assert.deepEqual(events,[{modelText:'真实模型返回的文字',receipts:accepted.map(({receiptId,text,at})=>({id:receiptId,text,at}))}])
   const notUsed=await draft({system:'无法纳入预算',before:[],after:[]},true)
   assert.equal(notUsed.kind,'draft');assert.equal(notifyPluginDelivered(notUsed,[part('30003','已发')],1,okay),false)
+})
+
+test('a discarded model patch can report exact delivery to SDK sent hooks only',async t=>{
+  const calls=[],sent=[],full=[]
+  let granted=true
+  const current=()=>granted
+  const turn=prepareRuntimeText({account:'onebot',bot,peer:uid,eventId:'20051',eventAt:Date.now(),text:'原输入',
+    baseSystem:'原本系统提示',isCurrent:()=>true})
+  assert.ok(turn);t.after(turn.finish)
+  const draft=await runTurn({...turn,limits:{outputTokens:100,maxCalls:1,maxReads:0},reserveCall:()=>true,
+    preparePluginRequest:()=>({current,patch:{system:'超出原预算',before:[],after:[]},
+      confirmDelivered:value=>full.push(value),confirmSent:value=>sent.push(value)}),
+    fitsRequest:request=>!request.messages[0].content.includes('超出原预算'),
+    complete:async request=>{calls.push(request.messages[0].content);return {kind:'final',text:'原模型原稿'}}})
+  assert.equal(calls.length,1);assert.match(calls[0],/^原本系统提示/u);assert.ok(!calls[0].includes('超出原预算'));assert.equal(draft.kind,'draft')
+  const part1={receiptId:'30151',text:'实际发送第一段',at:Date.now()},part2={receiptId:'30152',text:'实际发送第二段',at:Date.now()}
+  assert.equal(notifyPluginDelivered(draft,[part1],2,()=>true),false)
+  granted=false
+  assert.equal(notifyPluginDelivered(draft,[part1,part2],2,()=>true),false)
+  granted=true
+  assert.equal(notifyPluginDelivered(draft,[part1,part2],2,()=>true),true)
+  assert.equal(notifyPluginDelivered(draft,[part1,part2],2,()=>true),false)
+  assert.deepEqual(full,[])
+  assert.deepEqual(sent,[{receipts:[part1,part2].map(({receiptId,text,at})=>({id:receiptId,text,at}))}])
+})
+
+test('receipt-only transport does not replay, consume a revoked grant, or carry an unused model draft', {timeout:4000},async t=>{
+  class LocalSocket extends EventEmitter {
+    readyState=1
+    send(value,done){const data=JSON.parse(value);done();this.emit(data.kind,data)}
+    close(){this.readyState=3;this.emit('close')}
+    terminate(){this.close()}
+    feed(data){this.emit('message',JSON.stringify(data),false)}
+  }
+  const home=mkdtempSync(join(here,'.port-test-')), local=join(home,'data','astrbot-compat')
+  t.after(()=>rmSync(home,{recursive:true,force:true}))
+  mkdirSync(local,{recursive:true});writeFileSync(join(local,'endpoint.json'),JSON.stringify(capability))
+  const submissions=[], token='d'.repeat(32)
+  const bridge=createAstrBotBridge(home,{fetcher:async(url,options)=>{
+    const name=new URL(url).pathname, body=options.body&&JSON.parse(options.body)
+    if(name==='/status')return Response.json({ok:true,protocol:capability.protocol,version:capability.version,instance:capability.instance,
+      commands:[],nativeRuntime:{protocol:'napatri-runtime-v1',plainRequest:{protocol:'napatri-plain-request-v1'}}})
+    if(name==='/runtime/plain-request')return Response.json({ok:true,nonce:body.nonce,state:'unchanged',deliveryTicket:token,delivery:true,sendOnly:true})
+    if(name==='/runtime/plain-delivered'){submissions.push(body);return Response.json({ok:true})}
+    assert.fail(name)
+  }})
+  const socket=new LocalSocket(), ready=once(socket,'hello'), qq={}
+  const runtime=bridge.connectRuntime({describe:()=>({role:'atori',account:bot,model:'configured-model'}),currentOneBot:()=>qq,
+    socketFactory(){setImmediate(()=>socket.emit('open'));return socket},requestModel:()=>assert.fail('no independent model')})
+  t.after(()=>runtime.close());runtime.setOneBot(qq);await ready
+  const platform=once(socket,'onebot_state')
+  socket.feed({kind:'ready',protocol:'napatri-runtime-v1',oneBotProtocol:'napatri-onebot-v1'})
+  const [{lease}]=await platform;socket.feed({kind:'onebot_ready',lease,ok:true})
+  const signal=new AbortController();let granted=true
+  const prepare=id=>bridge.plainRequest({packet:packet(id,[text('真实来源')]),texts:['真实来源'],current:()=>granted,signal:signal.signal})
+  const result=await prepare('30115'), second=await prepare('30116')
+  assert.ok(result?.confirmSent&&second?.confirmSent)
+  signal.abort('model timer expired after draft')
+  const receipts=[{id:'30117',text:'只带实际发送文本',at:Date.now()}]
+  granted=false;await second.confirmSent({receipts});assert.deepEqual(submissions,[])
+  granted=true;await result.confirmSent({receipts});await result.confirmDelivered({modelText:'不要发送',receipts})
+  assert.deepEqual(submissions,[{ticket:token,lease,anchor:'30115',modelText:null,receipts,sendOnly:true}])
 })
 
 test('eligible rich replies reuse the original model, and only all exact text receipts settle an allowed history',async()=>{
@@ -765,6 +874,64 @@ test('same-session file and forward keep their native envelopes and actual recei
   assert.equal(planNativeCommandSend('send_group_forward_msg',{...params,messages:[{...node,data:{...node.data,uin:'12009'}}]},msg),null)
   assert.equal(planNativeCommandSend('send_group_forward_msg',{...params,messages:[{...node,data:{...node.data,content:[node,text('不能被丢掉')]}}]},msg),null)
   assert.ok(planNativeCommandSend('send_group_forward_msg',{...params,messages:[{...node,data:{...node.data,content:[node]}}]},msg))
+})
+
+test('OneBot upload projects only its exact original session and returns only a genuine file receipt',()=>{
+  const privateSource=packet('-701'), groupSource={...privateSource,message_type:'group',group_id:gid}
+  const file='base64://5L2g5aW9Cg=='
+  const input={group_id:gid,file,name:'说明.txt'}
+  assert.deepEqual(planNativeFileUpload('upload_group_file',{...input,folder:'/'},groupSource),
+    {message_type:'group',...input,upload_file:true})
+  assert.ok(planNativeFileUpload('upload_private_file',{user_id:uid,file,name:'说明.txt'},privateSource))
+  assert.equal(planNativeFileUpload('upload_group_file',input,privateSource),null)
+  for(const change of [{group_id:'19005'},{folder_id:'arbitrary'},{file:'E:/other.txt'},{file:'https://example.org/file'},{upload_file:false},{user_id:uid},{name:'../outside.txt'}]){
+    assert.equal(planNativeFileUpload('upload_group_file',{...input,...change},groupSource),null)
+  }
+  const receipt={status:'ok',retcode:0,data:{file_id:'real-file_handle/1=',message_id:17}}
+  assert.deepEqual(confirmedNativeFileUpload(receipt),{file_id:'real-file_handle/1='})
+  for(const rejected of [{...receipt,retcode:100},{...receipt,file_id:'other'},{...receipt,data:{message_id:17}},
+                         {...receipt,data:{file_id:null}},{...receipt,data:{file_id:'https://example.org/?forged'}}]){
+    assert.equal(confirmedNativeFileUpload(rejected),null)
+  }
+  assert.equal(confirmedNativeSend({status:'ok',retcode:0,data:{file_id:'real-file_handle/1='}}),null)
+})
+
+test('optional native file transport keeps its ticket and cannot retry an uncertain upload',{timeout:4000},async t=>{
+  class LocalSocket extends EventEmitter {
+    readyState=1;bufferedAmount=0
+    send(message,done){const frame=JSON.parse(message);done();this.emit(frame.kind,frame)}
+    close(){this.readyState=3;this.emit('close')}
+    terminate(){this.close()}
+    feed(frame){this.emit('message',JSON.stringify(frame),false)}
+  }
+  const home=mkdtempSync(join(here,'.port-test-')), root=join(home,'data','astrbot-compat')
+  mkdirSync(root,{recursive:true});writeFileSync(join(root,'endpoint.json'),JSON.stringify(capability))
+  t.after(()=>rmSync(home,{recursive:true,force:true}))
+  const socket=new LocalSocket(),login={},calls=[]
+  const resultFor=async frame=>{const response=once(socket,'onebot_command_result');socket.feed(frame);return (await response)[0].result}
+  const bridge=createAstrBotBridge(home,{fetcher:async(url,opts)=>{
+    if(new URL(url).pathname==='/status')return Response.json({ok:true,...capability,commands:['/morse'],nativeRuntime:{protocol:'napatri-runtime-v1'}})
+    const body=JSON.parse(opts.body), req={kind:'onebot_command_send',id:'c'.repeat(32),ticket:body.native.replyTicket,
+      lease:body.native.lease,sequence:1,action:'upload_private_file',params:{user_id:uid,file:'base64://aGk=',name:'file.txt'}}
+    assert.deepEqual(await resultFor(req),{state:'confirmed',data:{file_id:'gateway-receipt-A'}})
+    assert.deepEqual(await resultFor({...req,id:'e'.repeat(32),sequence:2}),{state:'unconfirmed'}) // different request, repeated file ID
+    assert.deepEqual(await resultFor({...req,id:'d'.repeat(32),sequence:3}),{state:'denied'})
+    return Response.json({ok:true,nonce:body.nonce,state:'handled'})
+  }})
+  const link=bridge.connectRuntime({describe:()=>({account:bot,role:'fixture',model:'configured'}),currentOneBot:()=>login,
+    commandFileProtocol:COMMAND_FILE_PROTOCOL,requestModel:()=>assert.fail('Unexpected model call'),socketFactory(){setImmediate(()=>socket.emit('open'));return socket}})
+  t.after(()=>link.close());const hello=once(socket,'hello'); link.setOneBot(login)
+  assert.equal((await hello)[0].commandFileProtocol,COMMAND_FILE_PROTOCOL)
+  const pending=once(socket,'onebot_state');socket.feed({kind:'ready',protocol:'napatri-runtime-v1',oneBotProtocol:'napatri-onebot-v1',
+    commandReplyProtocol:'napatri-command-reply-v1',commandFileProtocol:COMMAND_FILE_PROTOCOL})
+  const [{lease}]=await pending;socket.feed({kind:'onebot_ready',lease,ok:true})
+  const p=packet(), src=readAstrCommand(p,bot)
+  assert.equal(await bridge.run({packet:p,text:src,role:'fixture',bot,current:()=>true,secret:'fixture',
+    send:()=>assert.fail('No extra fallback on unknown delivery'),deliverNative:async(payload,live,action)=>{
+      assert.equal(action,'upload_private_file');assert.equal(payload.user_id,uid);assert.equal(live(),true)
+      calls.push(payload);return {state:'confirmed',data:{file_id:'gateway-receipt-A'}}
+    }}),true)
+  assert.equal(calls.length,2)
 })
 
 test('plugin asks for an existing authorized group without manual-broadcast confirmation',()=>{

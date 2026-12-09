@@ -6,6 +6,7 @@ import asyncio
 import secrets
 import time
 from collections import Counter, OrderedDict
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 
 from aiohttp import web
@@ -17,9 +18,11 @@ from astrbot.core.utils.plugin_scope import plugin_scope
 
 from native_hook_registry import current_hook, registered_hooks, waiting_instances
 from native_ingress import SELECTION, WAIT, entry_handlers, no_send
-from plain_request_hooks import NONCE, additions, event_identity, request_copy, valid_text
+from plain_request_hooks import NONCE, RICH_WAIT_MEDIA, additions, event_identity, request_copy, valid_text
 
 PROTOCOL = "napatri-plain-wait-v1"
+SDK_WAITER_PROTOCOL = "napatri-sdk-session-waiter-v1"
+ATTACHMENT_FOLLOW_PROTOCOL = "napatri-sdk-text-wait-attachment-v1"
 REQUEST = EventType.OnLLMRequestEvent
 RESPONSE = EventType.OnLLMResponseEvent
 
@@ -82,6 +85,8 @@ class LiveCohort:
     originals: list
     ids: list
     accepting: bool = True
+    attachment_follow: bool = False
+    attachment_offered: bool = False
     changed: asyncio.Event = field(default_factory=asyncio.Event)
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
@@ -113,11 +118,14 @@ class NativeTextWindow:
         self.cohorts = {}
         self.canceled = OrderedDict()
         self.live_appended = self.live_rejected = self.live_canceled = 0
+        self.sdk_waiter_deliveries = self.sdk_waiter_blocked = 0
+        self.attachment_deliveries = 0
         self.seen = OrderedDict()
         self.results = {}
         self.started = self.completed = self.followups = self.overlays = 0
         self.responses = self.stopped = self.rejected = self.errors = 0
         self.callbacks = Counter()
+        self.stop_reasons = Counter()
 
     @staticmethod
     def hooks(config, phase, instances=None):
@@ -132,12 +140,16 @@ class NativeTextWindow:
         phases = {"wait": waiting, "follow": list(self.hooks(config, EventType.AdapterMessageEvent, owners)),
                   "request": list(self.hooks(config, REQUEST, owners)), "response": list(self.hooks(config, RESPONSE, owners))}
         return {"protocol": PROTOCOL, "selection": SELECTION, "sourceProof": "admitted-batch", "sourceKinds": ["private", "group"],
-                "followupProtocol": "napatri-wait-followup-v1", "liveAppended": self.live_appended,
+                "followupProtocol": "napatri-wait-followup-v1", "sessionWaiterProtocol": SDK_WAITER_PROTOCOL,
+                "attachmentFollowProtocol":ATTACHMENT_FOLLOW_PROTOCOL,"attachmentDeliveries":self.attachment_deliveries,
+                "sdkWaiterDeliveries":self.sdk_waiter_deliveries,"sdkWaiterBlocked":self.sdk_waiter_blocked,
+                "liveAppended": self.live_appended,
                 "liveRejected": self.live_rejected, "liveCanceled": self.live_canceled, "openCohorts": len(self.cohorts),
                 "handlers": sorted(key for key, rows in phases.items() if rows),
                 "registrations": {key: sorted({p.name for _, p in rows}) for key, rows in phases.items()},
                 "started": self.started, "completed": self.completed, "followups": self.followups,
                 "overlays": self.overlays, "responseCallbacks": self.responses, "stopped": self.stopped,
+                "preModelStops": dict(self.stop_reasons),
                 "rejected": self.rejected, "errors": self.errors, "callbacksByPhase": dict(self.callbacks)}
 
     def drop_ticket(self, token):
@@ -234,7 +246,7 @@ class NativeTextWindow:
         alive = lambda: self.cohorts.get(key) is row and row.accepting and not row.task.done() and onebot.platform_is_ready(row.socket, row.lease)
         async with row.lock:
             scope = native.get("waitScope")
-            if (not alive() or position != len(row.ids) or not isinstance(scope, str)
+            if (not alive() or row.attachment_offered or position != len(row.ids) or not isinstance(scope, str)
                     or not NONCE.fullmatch(scope) or scope in row.scopes):
                 self.live_rejected += 1
                 return web.json_response({"ok": False, "state": "position_or_scope"}, status=409)
@@ -252,6 +264,56 @@ class NativeTextWindow:
             row.append(native, scope, text, mid)
             self.live_appended += 1
             return web.json_response({"ok": True, "id": mid, "position": position})
+
+    async def attachment(self, req):
+        body = await req.json()
+        absent = lambda: web.json_response({"ok":False,"state":"not_available"},status=409)
+        if not isinstance(body,dict) or set(body) != {"native","anchor","nonce"}:
+            return web.json_response({"ok":False},status=400)
+        native, anchor, nonce = (body[key] for key in ("native","anchor","nonce"))
+        if (not isinstance(native,dict) or native.get("structured") is not True or not isinstance(anchor,str)
+                or not isinstance(nonce,str) or not NONCE.fullmatch(nonce)):
+            return web.json_response({"ok":False},status=400)
+        onebot = self.runtime.onebot
+        socket, lease = onebot.socket,native.get("lease")
+        source, grant = native.get("readScope"),native.get("waiterScope")
+        if not all(isinstance(value,str) and NONCE.fullmatch(value) for value in (lease,source,grant)):
+            return web.json_response({"ok":False},status=400)
+        key = socket,lease,nonce
+        cohort = self.cohorts.get(key)
+        area = getattr(self.runtime.plain_request,"media_continuations",None)
+        if area is None or not cohort or not cohort.attachment_follow or anchor != cohort.ids[0]:
+            return absent()
+        live = lambda: (self.cohorts.get(key) is cohort and cohort.accepting and not cohort.task.done()
+                        and not cohort.task.cancelling() and onebot.platform_is_ready(socket,lease))
+        async with cohort.lock:
+            if not live() or cohort.attachment_offered:
+                return absent()
+            event = await onebot.plain_event(native,cohort.kind,observing=True)
+            if (event is None or event.unified_msg_origin != cohort.origin or event.get_sender_id() != cohort.sender
+                    or event.get_group_id() != cohort.group or not RICH_WAIT_MEDIA.intersection(event.get_extra("napatri_inbound_components") or ())
+                    or event.get_message_str().lstrip().startswith(("/","#"))):
+                return absent()
+            identity = event_identity(event)
+            if str(identity[1]) in cohort.ids or not live():
+                return absent()
+            cohort.attachment_offered = True
+
+        def current():
+            return (live() and event_identity(event)==identity and onebot.event_read_scopes.get(event)==(lease,source))
+
+        async def authorize():
+            witness = [source,cohort.kind,str(identity[2]),str(identity[3]),str(identity[4] or ""),str(identity[1]),anchor,nonce]
+            ingress = self.runtime.ingress
+            return (current() and await ingress.retention_current(socket,lease,grant,waiter_delivery=witness) and current()
+                    and ingress.copy_wait_attachment(source,socket,lease,event))
+
+        outcome = await area.deliver(event,socket=socket,deadline=asyncio.get_running_loop().time()+1.9,current=current,
+                                     lane="text",mixed=(anchor,nonce),authorize=authorize)
+        if outcome != "delivered":
+            return absent()
+        self.attachment_deliveries += 1
+        return web.json_response({"ok":True,"state":"followed"})
 
     async def prepare(self, req):
         body = await req.json()
@@ -329,11 +391,24 @@ class NativeTextWindow:
             self.seen[(lease, origin, mid)] = (stamp, None)
         self.active[key] = asyncio.current_task()
         cohort = LiveCohort(socket, lease, kind, origin, leader.get_sender_id(), leader.get_group_id(),
-                            self.active[key], members, scopes, originals, ids, accepting=body.get("liveFollowups") is True)
+                            self.active[key], members, scopes, originals, ids, accepting=body.get("liveFollowups") is True,
+                             attachment_follow=body.get("sdkSessionWaiter") is True and body.get("attachmentFollow") is True)
         if cohort.accepting:
             self.cohorts[cohort_key] = cohort
         self.started += 1
         collected = []
+        area = getattr(self.runtime.plain_request,"media_continuations",None) if body.get("sdkSessionWaiter") is True else None
+        loop = asyncio.get_running_loop()
+
+        async def waiter_permission(native,event):
+            read_scope, scope = native.get("readScope"), native.get("waiterScope")
+            if (not isinstance(read_scope,str) or not NONCE.fullmatch(read_scope)
+                    or not isinstance(scope,str) or not NONCE.fullmatch(scope) or not preflight()):
+                return False
+            witness = [read_scope,kind,str(event.get_self_id()),str(event.get_sender_id()),
+                       str(event.get_group_id() or ""),str(event.message_obj.message_id)]
+            return await self.runtime.ingress.retention_current(socket,lease,scope,waiter_delivery=witness)
+
         requested_model = self.runtime.descriptor["model"]
         try:
             async with asyncio.timeout(78):
@@ -354,12 +429,25 @@ class NativeTextWindow:
                         if event.is_stopped():
                             break
 
+                    entry_stopped = event.is_stopped()
+
+                    def waiter_current(slot):
+                        if not preflight() or event_identity(event) != identity or not self.runtime.plain_request.is_current(*slot):
+                            return False
+                        handler,owner,instance=slot
+                        current_config=self.runtime.lifecycle.astrbot_config_mgr.get_conf(origin)
+                        return any(h is handler and p is owner for h,p in self.hooks(current_config,WAIT,{owner.plugin_id:instance}))
+
                     async def run_wait():
                         ran = False
                         for slot in owner_wait:
                             if event.is_stopped() or not preflight():
                                 break
-                            ran |= await self.call(slot, event)
+                            window=area.open(event,socket=socket,owner=owner_id,deadline=loop.time()+76,
+                                current=lambda slot=slot:waiter_current(slot),lane="text",
+                                mixed_window=nonce if cohort.attachment_follow else None) if area is not None else nullcontext()
+                            with window:
+                                ran |= await self.call(slot, event)
                         return ran
 
                     owner_folded = set()
@@ -375,6 +463,19 @@ class NativeTextWindow:
                                 follow = scoped[cursor] if cursor < initial_count else await project(members[cursor])
                                 if follow is None:
                                     return reply("unavailable")
+                                if area is not None and not task.done():
+                                    native = members[cursor]
+                                    observed = await area.deliver(follow,socket=socket,deadline=loop.time()+2.45,
+                                        current=preflight,lane="text",task=task,
+                                        authorize=lambda:waiter_permission(native,follow))
+                                    if observed == "blocked":
+                                        self.sdk_waiter_blocked += 1
+                                        return reply("unavailable")
+                                    if observed == "delivered":
+                                        self.sdk_waiter_deliveries += 1
+                                        owner_folded.add(cursor)
+                                        cursor += 1
+                                        continue
                                 invoked = False
                                 for slot in owner_entry:
                                     if follow.is_stopped():
@@ -409,6 +510,11 @@ class NativeTextWindow:
                         if not task.done():
                             task.cancel()
                             await asyncio.gather(task, return_exceptions=True)
+                    if cohort.attachment_offered:
+                        # Attachment is waiter-only: its handler must not veto or
+                        # attach a result to the original text model request.
+                        self.completed += 1
+                        return reply("unchanged")
                     owner_texts = [value.strip() for value in originals[:cursor]]
                     handled = []
                     if not preflight() or event_identity(event) != identity:
@@ -418,7 +524,10 @@ class NativeTextWindow:
                         cohort.accepting = False
                         self.completed += 1
                         self.stopped += 1
-                        return reply("stopped", memberIds=list(ids))
+                        phase = "entry" if entry_stopped else "wait"
+                        owner_name = (owner_entry[0][1] if entry_stopped and owner_entry else owner_wait[0][1] if owner_wait else None)
+                        self.stop_reasons[phase + ":" + (owner_name.name if owner_name is not None else "unavailable")] += 1
+                        return reply("stopped", memberIds=list(ids), stopPhase=phase)
                     if not ran or event.is_stopped() or not validate_declared_sources(event, owner_texts, ids[cursor - 1]):
                         continue
                     original = owner_texts[0]
@@ -436,7 +545,8 @@ class NativeTextWindow:
                             cohort.accepting = False
                             self.completed += 1
                             self.stopped += 1
-                            return reply("stopped", memberIds=list(ids))
+                            self.stop_reasons["request:" + slot[1].name + ":" + slot[0].handler_name] += 1
+                            return reply("stopped", memberIds=list(ids), stopPhase="request")
                         if candidate.model != requested_model or candidate.session_id != origin:
                             continue
                         output = candidate.prompt
@@ -520,4 +630,5 @@ class NativeTextWindow:
 
     def routes(self):
         return [web.post("/runtime/plain-wait", self.prepare), web.post("/runtime/plain-wait-response", self.response),
-                web.post("/runtime/plain-wait-append", self.append), web.post("/runtime/plain-wait-cancel", self.cancel)]
+                web.post("/runtime/plain-wait-append", self.append), web.post("/runtime/plain-wait-cancel", self.cancel),
+                 web.post("/runtime/plain-wait-attachment", self.attachment)]

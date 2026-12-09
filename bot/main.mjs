@@ -121,12 +121,17 @@ import { createVoiceSend } from './lib/voice-send.mjs'
 import { createEars } from './lib/ears.mjs'
 import { createPortableMedia } from './lib/portable-media.mjs'
 import { portableFeatureRoute, portableFeatureStamp } from './lib/release-feature-spec.mjs'
-import { createAstrBotBridge, readAstrCommand } from './lib/portable-astrbot.mjs'
-import { projectScopedRead } from './lib/portable-astrbot-reads.mjs'
+import { createAstrBotBridge, preservesNamedReply, readAstrCommand } from './lib/portable-astrbot.mjs'
+import { MODEL_BOOT_PROTOCOL } from './lib/portable-astrbot-runtime.mjs'
+import { matchesSingleForwardSource, projectScopedRead } from './lib/portable-astrbot-reads.mjs'
 import { readObservedMedia } from './lib/portable-astrbot-inbound.mjs'
 import { createRichReplyStage } from './lib/portable-astrbot-rich-reply.mjs'
-import { confirmedNativeSend, permittedCommandCrossGroup, executeDecoratedReply, isDecoratedResult } from './lib/portable-astrbot-send.mjs'
+import { COMMAND_FILE_PROTOCOL, GROUP_FILES_PROTOCOL, GROUP_FOLDER_CREATE_PROTOCOL, commandFolderCreationAction, groupFolderCreationReceipt,
+  commandFileAction, confirmedNativeFileUpload, confirmedNativeSend, permittedCommandCrossGroup,
+  SINGLE_FORWARD_PROTOCOL, commandSingleForwardAction, singleForwardReceipt,
+  executeDecoratedReply, isDecoratedResult } from './lib/portable-astrbot-send.mjs'
 import { createConfiguredSessionLane } from './lib/portable-astrbot-bg-send.mjs'
+import { COMMAND_MANAGEMENT_PROTOCOL, commandManagementAction, executeGroupManagement } from './lib/portable-astrbot-management.mjs'
 import { createMediaCache } from './lib/media-cache.mjs'
 import { createMediaFetch } from './lib/media-fetch.mjs'
 import { createStickerCatalog } from './lib/sticker-catalog.mjs'
@@ -162,7 +167,7 @@ import { createBoundedEvidenceSource, evidenceSchemas, qzonePostTool } from './l
 import { renderCard, roleNamePattern } from './lib/persona-card.mjs'
 import { installCardTable } from './lib/release-runtime.mjs'
 import { byReleaseEnvironment, installationKey, normalizeReleaseQzoneGrants, permitsPacket, preparedRelease, readInstallCard, releaseBootIssues,
-  replaceJson, releaseMarker, writeReleaseRosterPolicy } from './lib/release-runtime.mjs'
+  portableModelSettings, replaceJson, releaseMarker, writeReleaseRosterPolicy } from './lib/release-runtime.mjs'
 import { readNapcatIdentity, napcatSocketUrl, createNapcatRoster, verifiedNapcatId, rosterMayReply, changeRosterGrant, createManualGroupBroadcast } from './lib/release-roster.mjs'
 import { oneBotBootConfig, readQqRegistry } from './lib/qq-access-config.mjs'
 import { acquirePortableQqLease, openPortableQqControl } from './lib/qq-portable-control.mjs'
@@ -191,10 +196,19 @@ if (process.argv.includes('--check-install')) {
 }
 if (!existsSync(CONFIG_PATH)) { diag('config missing', CONFIG_PATH); console.error(IS_RELEASE ? '请先双击打开控制台进行配置' : '缺少 config.json'); process.exit(1) }
 const inputConfig = JSON.parse(readFileSync(CONFIG_PATH, 'utf8'))
+// 2026-12-08：控制台的「管理者 QQ」只写 installation.ownerUid，而 autobio / 情绪影子
+// 等按顶层 owners[0] 找主人；老配置里 owners 为空时就报「[应急] 功能 autobio 不可用：
+// owner missing」。这里只在 owners 为空时用 ownerUid 兜底，不改磁盘上的配置。
+if (!Array.isArray(inputConfig.owners) || !inputConfig.owners.length) {
+  const ownerFallback = String(inputConfig?.installation?.ownerUid || '').trim()
+  if (/^[1-9]\d{4,19}$/u.test(ownerFallback)) inputConfig.owners = [ownerFallback]
+}
 diag('config loaded', { profile: inputConfig?.installation?.profile, botUid: inputConfig?.installation?.botUid,
   ownerUid: inputConfig?.installation?.ownerUid, emotionState: inputConfig?.emotionState?.enabled === true,
   apiKey: !!inputConfig?.llm?.apiKey, wsUrl: inputConfig?.napcat?.wsUrl })
 let INSTALL = null, activeQq = null, portableLease = null, bootControl = null, reverseOneBot = null, removeBootSignals = () => {}
+const ASTR_PLUGINS = IS_RELEASE ? createAstrBotBridge(HERE) : null
+let astrRuntimeLink = null, astrPlatformPorts = null
 // P11：控制台要看到的是运行态（不是配置开关快照）。
 let RUNTIME_STATES = Object.freeze({ reader: 'off', emotion: 'off', hippocampus: 'off', eventMemory: 'off', at: 0 })
 let refreshRuntimeStates = () => {}
@@ -219,9 +233,24 @@ try {
     diag('portable lease acquired', { pid: process.pid })
     const boot = { pid: process.pid, startedAt:Date.now(), mode:'portable-' + activeQq.kind,
       mainDigest:createHash('sha256').update(readFileSync(new URL(import.meta.url))).digest('hex').slice(0,16) }
+    // Bind the existing plugin host to the already configured model before
+    // any platform awaits identity. Until the live runtime hands over its
+    // ports, there is no platform connection, scope or authority to announce.
+    const modelRoute = Object.freeze(portableModelSettings(inputConfig.llm))
+    astrRuntimeLink = ASTR_PLUGINS.connectRuntime({
+      describe:()=>({role:inputConfig.installation.profile,model:modelRoute.model,
+        account:INSTALL?.settings.botUid || '',owner:INSTALL?.settings.ownerUid || ''}),
+      requestModel:(body,signal)=>astrbotModelRequest(modelRoute,body,signal,astrPlatformPorts?.reasoningEffort),
+      currentOneBot:()=>astrPlatformPorts?.currentOneBot() ?? null,
+      readOneBot:(...args)=>astrPlatformPorts?.readOneBot(...args) ?? null,
+      deliverConfiguredSession:(...args)=>astrPlatformPorts?.deliverConfiguredSession(...args) ?? {state:'denied',receipts:[]},
+      commandFileProtocol:COMMAND_FILE_PROTOCOL,groupFilesProtocol:GROUP_FILES_PROTOCOL,groupFolderCreateProtocol:GROUP_FOLDER_CREATE_PROTOCOL,
+      commandManagementProtocol:COMMAND_MANAGEMENT_PROTOCOL,modelBootProtocol:MODEL_BOOT_PROTOCOL,singleForwardProtocol:SINGLE_FORWARD_PROTOCOL,
+      log:text=>astrPlatformPorts ? astrPlatformPorts.log(text) : diag('AstrBot model runtime',text),
+    })
     if (activeQq.kind === 'official') {
       const { runOfficialPortable } = await import('./lib/qq-official.mjs')
-      await runOfficialPortable({ home:HERE, cfg:inputConfig, connection:activeQq, boot, onExit:()=>process.exit(0) })
+      await runOfficialPortable({ home:HERE, cfg:inputConfig, connection:activeQq, boot, onExit:()=>{astrRuntimeLink?.close();process.exit(0)} })
       // This runtime never runs the OneBot host beside it.
       await new Promise(() => {})
     }
@@ -230,6 +259,7 @@ try {
     const stopBoot = async () => {
       if (stopping) return
       stopping=true
+      astrRuntimeLink?.close()
       await Promise.allSettled([reverseOneBot?.close(),bootControl?.close()])
       process.exit(0)
     }
@@ -280,7 +310,6 @@ try {
 }
 catch (error) { writeBootError('boot_failed', error?.message || error); diagError('fatal boot error', error); console.error(error.message); process.exit(1) }
 const cfg = INSTALL?.cfg || inputConfig
-const ASTR_PLUGINS = INSTALL ? createAstrBotBridge(HERE) : null
 const releaseFeatureBinding = INSTALL ? Object.freeze({ installation:installationKey(HERE), role:INSTALL.settings.profile,
   account:INSTALL.settings.botUid, owner:INSTALL.settings.ownerUid }) : null
 const qzoneSocketInfo = new WeakMap()
@@ -688,16 +717,15 @@ const apiKey = cfg.llm.apiKey || process.env.DEEPSEEK_API_KEY || ''
 if (!apiKey) { console.error('没有 API Key'); process.exit(1) }
 // AstrBot's native Provider uses the existing configured model here. No
 // upstream credentials, alternate endpoint or platform permission is exported.
-let astrRuntimeLink = null
-async function astrbotModelRequest(body, signal) {
-  if (!body || typeof body!=='object' || Array.isArray(body) || !Array.isArray(body.messages) || body.model!==cfg.llm.model)
+async function astrbotModelRequest(llm, body, signal, reasoningEffort = llm.reasoningEffort) {
+  if (!body || typeof body!=='object' || Array.isArray(body) || !Array.isArray(body.messages) || body.model!==llm.model)
     return Response.json({error:{message:'Requested model is not configured in NapAtri',type:'invalid_request_error'}},{status:400})
   const payload={...body}
-  if (cfg.llm.reasoningEffort && /deepseek-(v4-pro|flash)/i.test(cfg.llm.model) && payload.reasoning_effort===undefined)
-    payload.reasoning_effort=String(cfg.llm.reasoningEffort)
-  return fetch(`${cfg.llm.baseUrl.replace(/\/$/, '')}/chat/completions`, {
+  if (reasoningEffort && /deepseek-(v4-pro|flash)/i.test(llm.model) && payload.reasoning_effort===undefined)
+    payload.reasoning_effort=String(reasoningEffort)
+  return fetch(`${llm.baseUrl}/chat/completions`, {
     method:'POST',redirect:'error',signal:AbortSignal.any([signal,AbortSignal.timeout(180000)]),
-    headers:{'content-type':'application/json',authorization:`Bearer ${apiKey}`},body:JSON.stringify(payload),
+    headers:{'content-type':'application/json',authorization:`Bearer ${llm.apiKey}`},body:JSON.stringify(payload),
   })
 }
 
@@ -783,11 +811,6 @@ const astrConfiguredSession = ASTR_PLUGINS ? createConfiguredSessionLane({
   noteGroupReceipt:gid=>markReply(`g:${gid}`),
   log:text=>log('[AstrBot 插件] '+text),
 }) : null
-if (ASTR_PLUGINS) astrRuntimeLink=ASTR_PLUGINS.connectRuntime({
-  describe:()=>({role:INSTALL.settings.profile,account:INSTALL.settings.botUid,owner:INSTALL.settings.ownerUid,model:cfg.llm.model}),
-  requestModel:astrbotModelRequest,currentOneBot:currentReleaseSocket,readOneBot:astrbotOneBotRead,
-  deliverConfiguredSession:astrConfiguredSession,log,
-})
 
 // A rejected preview is not delivery history. Keep it file-only rather
 // than forwarding it to stdout or the control console's log ring.
@@ -4723,8 +4746,29 @@ ${desc ? '表情包看起来是：' + desc.slice(0, 40) : '（看不出具体内
 // ---------- OneBot11 ----------
 let ws, selfId = null, selfName = ACTOR
 const friendSet = new Set()   // 好友 uid
+// Same model socket; the platform can now supply only its verified lease.
+if (ASTR_PLUGINS && INSTALL) astrPlatformPorts=Object.freeze({currentOneBot:currentReleaseSocket,
+  readOneBot:astrbotOneBotRead,deliverConfiguredSession:astrConfiguredSession,reasoningEffort:cfg.llm.reasoningEffort,log})
 function currentReleaseSocket() {
   return INSTALL && ws?.readyState === 1 && atoriRuntimeLogin?.socket === ws && String(selfId || '') === INSTALL.settings.botUid ? ws : null
+}
+function astrbotPrivateSourceRetained(uid){
+  if(OPERATOR_WITHDRAWN.has(uid))return false
+  const value=portableService()?.knownStatus?.(uid)
+  return value?.allowed===true&&value.gap===false
+}
+function astrbotOneBotRecordCurrent(row,account){
+  if(row.group){
+    if(!GROUP_MEMORY_ON||!groupAllowed(row.group)||groupMuted(row.group)||GROUP_WITHDRAWN.has(`${row.group}:${row.actor}`))return false
+    if(row.actor!==account){
+      const value=groupMemoryStore(groupMemoryBinding(account,row.group,row.actor))?.status()
+      if(value?.allowed!==true||value.gap!==false)return false
+    }
+    return isGroupLexiconSourceActive({dir:GROUP_LEXICON_DIR,gid:row.group,account,author:row.actor,sourceEventId:row.id})===true
+  }
+  return permitsPacket(INSTALL.settings,{message_type:'private',self_id:account,user_id:row.peer},
+    {login:account,friend:friendSet.has(row.peer)})&&!friendMuted(row.peer)&&astrbotPrivateSourceRetained(row.peer)&&
+    !recalledConvEvents.has(row.id)&&!isForgotten(FORGET_FILE,row.id)
 }
 async function astrbotOneBotScopedRead(socket, { plan, caller, current }) {
   const account=String(selfId??''), socketCurrent=()=>!!socket&&socket===currentReleaseSocket()&&!PILOT.state.shuttingDown&&current()===true
@@ -4735,21 +4779,8 @@ async function astrbotOneBotScopedRead(socket, { plan, caller, current }) {
     : peerInScope(caller.peer)&&!OPERATOR_WITHDRAWN.has(caller.peer)
   if(!INSTALL||!plan||!socketCurrent()||plan.account!==account||caller.account!==account||!callerInScope()||
     (plan.group&&!groupInScope(plan.group))||(plan.peer&&!peerInScope(plan.peer)))return null
-  const privateGrant=uid=>{
-    if(OPERATOR_WITHDRAWN.has(uid))return false
-    const value=portableService()?.knownStatus?.(uid)
-    return value?.allowed===true&&value.gap===false
-  }
-  const groupGrant=(gid,uid)=>{
-    if(!GROUP_MEMORY_ON||GROUP_WITHDRAWN.has(`${gid}:${uid}`))return false
-    if(uid===account)return true
-    const value=groupMemoryStore(groupMemoryBinding(account,gid,uid))?.status()
-    return value?.allowed===true&&value.gap===false
-  }
-  const recordAllowed=row=>row.group? groupInScope(row.group)&&groupGrant(row.group,row.actor)&&
-    isGroupLexiconSourceActive({dir:GROUP_LEXICON_DIR,gid:row.group,account,author:row.actor,sourceEventId:row.id})===true :
-    peerInScope(row.peer)&&privateGrant(row.peer)&&!recalledConvEvents.has(row.id)&&!isForgotten(FORGET_FILE,row.id)
-  if(plan.kind==='history'&&(plan.group?!GROUP_MEMORY_ON:!privateGrant(plan.peer)))return null
+  const recordAllowed=row=>astrbotOneBotRecordCurrent(row,account)
+  if(plan.kind==='history'&&(plan.group?!GROUP_MEMORY_ON:!astrbotPrivateSourceRetained(plan.peer)))return null
   if(plan.proof){
     const proof={group:plan.proof.group,peer:plan.proof.peer,actor:plan.proof.actor,id:plan.proof.message}
     if(!recordAllowed(proof))return null
@@ -4785,7 +4816,7 @@ async function astrbotOneBotRead(action, socket, scoped) {
 }
 // This adapter borrows the original, already admitted Runtime source and
 // the existing memory grant. It never grants a new scope or scans old records.
-function astrbotPreparePlainRequest(packet, texts, { permit, signal, waitTicket, allowEntryResult }) {
+function astrbotPreparePlainRequest(packet, texts, { permit, signal, waitTicket, allowEntryResult, conversationView, replyToolCurrent }, replyPackets=[packet]) {
   const frame=permit?.frame, socket=releaseInboundSocket.get(packet)
   const peer=String(packet?.user_id??''), account=String(packet?.self_id??''), eventId=String(packet?.message_id??'')
   const group=packet?.message_type==='group', gid=group?String(packet.group_id??''):''
@@ -4799,18 +4830,31 @@ function astrbotPreparePlainRequest(packet, texts, { permit, signal, waitTicket,
     return grant?.allowed===true&&grant.gap===false&&Number.isSafeInteger(grant.generation) ? grant.generation : null
   }
   const generation=relevantGrant()
-  return generation===null ? null : ASTR_PLUGINS.plainRequest({packet,texts,signal,waitTicket,allowEntryResult,current:()=>relevantGrant()===generation})
+  if(generation===null||signal?.aborted)return null
+  // The request timer only bounds the pre-model work. After an admitted
+  // draft, authority for actual receipts is the original live turn/grant.
+  const current=()=>relevantGrant()===generation
+  return ASTR_PLUGINS.plainRequest({packet,texts,signal,waitTicket,allowEntryResult,current,
+    ...(conversationView?{conversationView}:{}), ...(typeof replyToolCurrent==='function'?{replyToolCurrent}:{})}).then(result=>{
+    if(group&&!signal?.aborted&&frame.eventIds?.length===replyPackets.length&&
+       replyPackets.every((source,i)=>String(source.message_id)===frame.eventIds[i]&&releaseInboundSocket.get(source)===socket)&&
+       preservesNamedReply(result,replyPackets,current)){
+      log('[AstrBot 插件] 点名已核验：原回复不随插件的模型前静默取消 ('+result.stopPhase+')')
+      return null
+    }
+    return result
+  })
 }
 // Verify every source in the admitted reply batch; ambient observations
 // cannot enter this lane or hold the original model lock.
-function astrbotPrepareTextWait(packets, { current, signal, attachFollow }) {
+function astrbotPrepareTextWait(packets, { current, signal, attachFollow, attachBoundary }) {
   const source=packets?.[0], socket=source&&releaseInboundSocket.get(source)
   const peer=String(source?.user_id??''), account=String(source?.self_id??''), kind=source?.message_type
   const group=kind==='group', gid=group?String(source.group_id??''):''
   if(!socket||!peer||!account||!ASTR_PLUGINS||!['private','group'].includes(kind)||group&&!gid)return null
   let members=packets
-  const generation=(cohort=members)=>{
-    if(current()!==true||signal?.aborted||socket!==currentReleaseSocket()||PILOT.state.shuttingDown||AUTONOMY_CONTROL.paused()||
+  const generation=(cohort=members,{readOnly=false}={})=>{
+    if((!readOnly&&(current()!==true||signal?.aborted))||socket!==currentReleaseSocket()||PILOT.state.shuttingDown||AUTONOMY_CONTROL.paused()||
        String(selfId)!==account||(group?GROUP_WITHDRAWN.has(`${gid}:${peer}`):OPERATOR_WITHDRAWN.has(peer))||!cohort.every(packet=>{
          const event=String(packet.message_id??'')
          return releaseInboundSocket.get(packet)===socket&&packet.message_type===kind&&String(packet.group_id??'')===gid&&
@@ -4830,11 +4874,45 @@ function astrbotPrepareTextWait(packets, { current, signal, attachFollow }) {
     members=next
     return receiver(packet,position)
   }:null):undefined
-  return ASTR_PLUGINS.plainWait({packets,signal,current:()=>generation()===expected,attachFollow:attach})
+  const stillCurrent=()=>generation()===expected
+  return ASTR_PLUGINS.plainWait({packets,signal,current:stillCurrent,attachFollow:attach,attachBoundary,
+    attachmentCurrent:()=>generation(members,{readOnly:true})===expected}).then(result=>{
+    if(group&&preservesNamedReply(result,members,stillCurrent)){
+      log('[AstrBot 插件] 点名已核验：原回复不随插件的模型前静默取消 ('+result.stopPhase+')')
+      return {...result,stopped:false,advisoryStop:true}
+    }
+    return result
+  })
 }
 const astrbotRichStages = new WeakMap()
 const ASTRO_CURRENT_MEDIA = new Set(['image','record','voice','video','file','forward','face','mface'])
-function astrbotMediaStage(packet,target) {
+function astrbotOfferMediaWaitText(packet,target,admissionCurrent){
+  if(!ASTR_PLUGINS||!INSTALL||!Array.isArray(packet?.message)||
+     !packet.message.every(part=>['text','at'].includes(part?.type)))return
+  const text=packet.message.filter(part=>part.type==='text').map(part=>String(part.data?.text??'')).join('').trim()
+  if(!text||text.startsWith('/')||text.startsWith('#'))return
+  const socket=releaseInboundSocket.get(packet), kind=packet.message_type
+  const group=kind==='group',gid=group?String(packet.group_id??''):'',peer=String(packet.user_id??'')
+  const account=String(packet.self_id??''),mid=String(packet.message_id??''),epoch=privateConvEpoch.get(peer)||0
+  if(!socket||!['group','private'].includes(kind)||!mid||String(target.msgId)!==mid||String(target.uid)!==peer||
+     (group?String(target.gid)!==gid:String(target.gid)!=='private'))return
+  let generation
+  const current=()=>{
+    if(admissionCurrent()!==true||socket!==currentReleaseSocket()||releaseInboundSocket.get(packet)!==socket||PILOT.state.shuttingDown||AUTONOMY_CONTROL.paused()||mutedTarget(packet)||
+       String(selfId)!==account||String(packet.self_id)!==account||packet.message_type!==kind||String(packet.user_id)!==peer||String(packet.message_id)!==mid||
+       String(packet.group_id??'')!==gid||!permitsPacket(INSTALL.settings,packet,{login:account,friend:friendSet.has(peer),groupPermitted:group&&groupAllowed(gid)}))return false
+    if(group?GROUP_WITHDRAWN.has(`${gid}:${peer}`)||ATORI_RUNTIME?.groupInputStopped?.(packet)||
+       isGroupLexiconSourceActive({dir:GROUP_LEXICON_DIR,gid,account,sourceEventId:mid,author:peer})!==true:
+       R.private!==true||OPERATOR_WITHDRAWN.has(peer)||recalledConvEvents.has(mid)||isForgotten(FORGET_FILE,mid)||
+         !Number.isSafeInteger(packet._runtimeInboundSeq)||packet._runtimeInboundSeq!==privateIncomingEpoch.get(peer)||(privateConvEpoch.get(peer)||0)!==epoch)return false
+    const grant=group?groupMemoryStore(groupMemoryBinding(account,gid,peer))?.status():portableService()?.knownStatus?.(peer)
+    if(grant?.allowed!==true||grant.gap!==false||!Number.isSafeInteger(grant.generation))return false
+    generation??=grant.generation
+    return generation===grant.generation
+  }
+  void ASTR_PLUGINS.offerMediaWaitText({packet,current}).catch(()=>{})
+}
+function astrbotMediaAuthority(packet,target) {
   if(!ASTR_PLUGINS||!INSTALL||!Array.isArray(packet?.message)||!packet.message.some(part=>ASTRO_CURRENT_MEDIA.has(part?.type))||
     target._evalMode||target.opponent||target._interject||target._crossConversationMemory)return null
   const group=packet.message_type==='group', uid=String(packet.user_id??''), gid=String(packet.group_id??''), mid=String(packet.message_id??'')
@@ -4843,15 +4921,19 @@ function astrbotMediaStage(packet,target) {
   if(!socket||!['private','group'].includes(packet.message_type)||!/^[-]?[1-9][0-9]{0,19}$/u.test(mid)||
     String(target.msgId)!==mid||String(target.uid)!==uid||(group?String(target.gid)!==gid:String(target.gid)!=='private')||
     (turn&&(!Array.isArray(turn.sources)||turn.sources.length!==1||String(turn.sources[0])!==mid)))return null
-  const grantGeneration=()=>{
-    if(socket!==currentReleaseSocket()||!account||String(selfId)!==account||PILOT.state.shuttingDown||AUTONOMY_CONTROL.paused()||mutedTarget(packet)||
+  const grantGeneration=(waiterReadOnly=false)=>{
+    if(socket!==currentReleaseSocket()||releaseInboundSocket.get(packet)!==socket||!account||String(selfId)!==account||
+       String(packet.self_id)!==account||String(packet.user_id)!==uid||String(packet.message_id)!==mid||String(packet.group_id??'')!==gid||
+       packet.message_type!==(group?'group':'private')||
+       PILOT.state.shuttingDown||AUTONOMY_CONTROL.paused()||mutedTarget(packet)||
        !permitsPacket(INSTALL.settings,packet,{login:account,friend:friendSet.has(uid),groupPermitted:group&&groupAllowed(gid)})||
        (turn&&turn.current()!==true))return null
     if(group){
       if(packet._p3Claimed!==true||decision?.recipient!=='bot'||reader?.recipient!=='bot'||packet._p3Decision!==decision||packet._groupReaderDecision!==reader||
         GROUP_WITHDRAWN.has(`${gid}:${uid}`)||ATORI_RUNTIME?.groupInputStopped?.(packet)||
         isGroupLexiconSourceActive({dir:GROUP_LEXICON_DIR,gid,account,sourceEventId:mid,author:uid})!==true)return null
-    }else if(R.private!==true||!Number.isSafeInteger(packet._runtimeInboundSeq)||packet._runtimeInboundSeq!==privateIncomingEpoch.get(uid)||
+    }else if(R.private!==true||!Number.isSafeInteger(packet._runtimeInboundSeq)||
+       (!waiterReadOnly&&packet._runtimeInboundSeq!==privateIncomingEpoch.get(uid))||
       (privateConvEpoch.get(uid)||0)!==target._convEpoch||OPERATOR_WITHDRAWN.has(uid)||recalledConvEvents.has(mid)||isForgotten(FORGET_FILE,mid))return null
     const grant=group?groupMemoryStore(groupMemoryBinding(account,gid,uid))?.status():portableService()?.knownStatus?.(uid)
     return grant?.allowed===true&&grant.gap===false&&Number.isSafeInteger(grant.generation)?grant.generation:null
@@ -4861,9 +4943,17 @@ function astrbotMediaStage(packet,target) {
   const caption=packet.message.filter(part=>part?.type==='text').map(part=>String(part.data?.text??'')).join('')
   const current=()=>grantGeneration()===expected
   // NapAtri's transient picture reply does not enrol delivery persistence.
-  const transient=!!turn
+  return {mid,caption,current,transient:!!turn,mediaWaitCurrent:()=>grantGeneration(true)===expected}
+}
+function astrbotMediaStage(packet,target) {
+  const authority=astrbotMediaAuthority(packet,target)
+  if(!authority)return null
+  const {mid,caption,current,transient,mediaWaitCurrent}=authority
   const stage=createRichReplyStage({current,anchor:mid,transient,
-    prepare:signal=>ASTR_PLUGINS.plainRequest({packet,texts:[caption],current,signal,structured:true,transient})})
+    prepare:signal=>ASTR_PLUGINS.plainRequest({packet,texts:[caption],current,signal,structured:true,transient,
+      // New input may obsolete the old reply, not the short, read-only
+      // waiter which explicitly asked for another admitted event.
+      ...(!transient?{mediaWaitCurrent}:{})})})
   astrbotRichStages.set(target,stage)
   return stage
 }
@@ -4958,8 +5048,22 @@ const releaseBroadcast = INSTALL ? createManualGroupBroadcast({
 let retryCount = 0   // 连续连接失败次数（用于退避）
 const pending = new Map()
 let echoSeq = 0
+const NATIVE_MANAGEMENT_ACK=Symbol('verified original group action')
+const NATIVE_SINGLE_FORWARD_ACK=Symbol('verified original single forward')
 
-function call(action, params, timeout = 15000) {
+function call(action, params, timeout = 15000, ackMode) {
+  const rawManagement=INSTALL&&ackMode===NATIVE_MANAGEMENT_ACK&&(commandManagementAction(action)||commandFolderCreationAction(action))
+  if(rawManagement&&(!currentReleaseSocket()||!groupAllowed(params.group_id)||groupMuted(params.group_id)||AUTONOMY_CONTROL.paused())){
+    return Promise.reject(Error('原群管理会话不再有效'))
+  }
+  const rawForward=INSTALL&&ackMode===NATIVE_SINGLE_FORWARD_ACK&&commandSingleForwardAction(action)
+  if(rawForward){
+    const peer=String(params.user_id??'')
+    const allowed=action==='forward_group_single_msg'?groupAllowed(params.group_id)&&!groupMuted(params.group_id):
+      !!peer&&permitsPacket(INSTALL.settings,{message_type:'private',self_id:selfId,user_id:peer},
+        {login:selfId,friend:friendSet.has(peer)})&&!friendMuted(peer)
+    if(!allowed||!currentReleaseSocket()||AUTONOMY_CONTROL.paused())return Promise.reject(Error('原单条转发会话不再有效'))
+  }
   if (INSTALL && /^send_qzone(?:_msg)?$/u.test(action)) return Promise.reject(Error('说说只能经独立的受权发布入口。'))
   if (INSTALL && /^send_|^set_(?:friend|group)_add_request$|^group_poke$|^friend_poke$/u.test(action)) {
     const loggedIn = atoriRuntimeLogin?.socket === ws && String(selfId || '') === INSTALL.settings.botUid
@@ -4974,7 +5078,7 @@ function call(action, params, timeout = 15000) {
   return new Promise((resolve, reject) => {
     if (!ws || ws.readyState !== 1) return reject(new Error('WebSocket 未连接'))
     const socket = ws, echo = String(++echoSeq)
-    pending.set(echo, { resolve, reject, socket })
+    pending.set(echo, { resolve, reject, socket, rawManagement:rawManagement||rawForward })
     try { socket.send(JSON.stringify({ action, params, echo })) }
     catch (e) { pending.delete(echo); reject(e); return }
     setTimeout(() => { if (pending.has(echo)) { pending.delete(echo); reject(new Error('动作超时: ' + action)) } }, timeout)
@@ -6360,16 +6464,76 @@ async function replyFlow(data, target, reason, countIt = true, preparedFlash = n
       let charged=false
       if (await ASTR_PLUGINS.run({packet:data,text:command,role:INSTALL.settings.profile,bot,current,secret:cfg.webui.controlToken,
         canCrossGroup, canAtAll:()=>!isPrivate&&isOwner(uid)&&releasePolicy.features.groupBroadcast,
-        async deliverNative(payload,live) {
+        async manageNative(plan,live,onAttempt) {
+          const allowed=()=>live()&&current()&&plan.account===bot&&plan.actor===uid&&
+            (isPrivate?canCrossGroup(plan.group):String(data.group_id)===plan.group&&groupAllowed(plan.group)&&!groupMuted(plan.group))
+          const wireId=value=>Number.isSafeInteger(Number(value))?Number(value):value
+          const receipt=await executeGroupManagement(plan,{current:allowed,onAttempt,
+            memberInfo(group,member){
+              if(!allowed())throw Error('原群管理会话已失效')
+              return call('get_group_member_info',{group_id:wireId(group),user_id:wireId(member),no_cache:true},3000)
+            },
+            transmit(action,params){
+              if(!allowed())throw Error('原群管理权限已失效')
+              return call(action,{...params,group_id:wireId(params.group_id),
+                ...(params.user_id===undefined?{}:{user_id:wireId(params.user_id)})},7000,NATIVE_MANAGEMENT_ACK)
+            }})
+          if(receipt.state==='confirmed')log('[AstrBot 插件] 群管理动作获得原 OneBot 确认')
+          if(receipt.state==='unconfirmed')log('[AstrBot 插件] 群管理动作结果未确认，不重发')
+          return receipt
+        },
+        async forwardNative(plan,live,onAttempt) {
+          const proof=plan.read.proof, record={group:proof.group,peer:proof.peer,actor:proof.actor,id:proof.message}
+          const ready=()=>live()&&current()&&plan.account===bot&&plan.actor===uid&&plan.command===id&&
+            (isPrivate?plan.kind==='private'&&plan.peer===uid&&!OPERATOR_WITHDRAWN.has(uid):
+              plan.kind==='group'&&plan.group===String(data.group_id)&&!GROUP_WITHDRAWN.has(`${plan.group}:${uid}`))&&
+            proof.time>=Math.floor(atoriRuntimeLogin.since/1000)&&Date.now()-proof.time*1000<=120_000&&astrbotOneBotRecordCurrent(record,bot)
+          if(!ready())return {state:'denied'}
+          // Confirm the current record against the same observed source, then
+          // give the original gateway its ID, never rebuild the old contents.
+          const row=await call(plan.read.action,plan.read.params,3800)
+          if(!ready()||!oneBotSucceeded(row)||!matchesSingleForwardSource(plan,row.data))return {state:'denied'}
+          onAttempt()
+          if(countIt&&!isOwner(uid)&&!charged)markReply(isPrivate?'u:'+uid:'g:'+data.group_id)
+          charged=true
+          try{
+            const ack=await call(plan.action,plan.params,7000,NATIVE_SINGLE_FORWARD_ACK)
+            const receipt=ready()?singleForwardReceipt(ack,plan):{state:'unconfirmed'}
+            if(receipt.state==='confirmed')log('[AstrBot 插件] 单条转发取得新消息回执')
+            if(receipt.state==='acknowledged')log('[AstrBot 插件] 单条转发取得动作确认，无消息 ID')
+            if(receipt.state==='unconfirmed')log('[AstrBot 插件] 单条转发结果未确认，不重发')
+            return receipt
+          }catch{return {state:'unconfirmed'}}
+        },
+        async deliverNative(payload,live,nativeAction) {
+          const upload=commandFileAction(nativeAction),mkdir=commandFolderCreationAction(nativeAction)
           const sameSession=payload.message_type===data.message_type&&
             (isPrivate?String(payload.user_id)===uid:String(payload.group_id)===String(data.group_id))
-          if (!live()||!current()||(!sameSession&&!(payload.message_type==='group'&&canCrossGroup(payload.group_id)))) return {state:'rejected'}
+          if (!live()||!current()||(nativeAction!==undefined&&!upload&&!mkdir)||
+            (!sameSession&&(upload||mkdir||!(payload.message_type==='group'&&canCrossGroup(payload.group_id))))) return {state:'rejected'}
+           if(mkdir){
+             if(isPrivate||!sameSession)return {state:'denied'}
+             const {message_type:_type,...params}=payload, group=Number(params.group_id)
+             try{
+               const ack=await call(nativeAction,{...params,group_id:Number.isSafeInteger(group)?group:params.group_id},7000,NATIVE_MANAGEMENT_ACK)
+               const receipt=lease===currentReleaseSocket()&&live()&&current()?groupFolderCreationReceipt(ack,payload):{state:'unconfirmed'}
+               if(receipt.state==='confirmed')log('[AstrBot 插件] 群目录创建取得原协议目录 ID')
+               if(receipt.state==='unconfirmed')log('[AstrBot 插件] 群目录创建结果未确认，不重试')
+               return receipt
+             }catch{return {state:'unconfirmed'}}
+           }
           if (countIt && !isOwner(uid) && !charged) markReply(isPrivate ? 'u:'+uid : 'g:'+data.group_id)
           charged=true
           try {
-            const ack=await call('send_msg',payload,10000)
-            const proof=lease===currentReleaseSocket()&&confirmedNativeSend(ack)
+            const {message_type: _type, ...uploadPayload}=payload
+            const destKey=isPrivate?'user_id':'group_id', address=uploadPayload[destKey]
+             const ack=upload?await call(nativeAction,{...uploadPayload,[destKey]:Number.isSafeInteger(Number(address))?Number(address):address},10000):await call('send_msg',payload,10000)
+            const proof=lease===currentReleaseSocket()&&(upload?confirmedNativeFileUpload(ack,payload):confirmedNativeSend(ack))
             if (proof) {
+              if (upload) {
+                log('[AstrBot 插件] 取得原协议文件上传回执')
+                return {state:'confirmed',data:proof}
+              }
               log('[AstrBot 插件] 原生指令段已获真实 QQ 回执')
               if (payload.message.every(part=>part.type==='node')) log('[AstrBot 插件] 原生合并转发已获真实 QQ 回执')
               if (!sameSession) log('[AstrBot 插件] 已授权目标的跨群回复获真实 QQ 回执')
@@ -6497,6 +6661,12 @@ async function replyFlow(data, target, reason, countIt = true, preparedFlash = n
   if (!QUOTA_ON) log('[配额] 已关闭（群聊不限条数）')
   else log(`[配额] 10 分钟内已用 ${used}/${MAX_PER_10MIN}${countIt ? '' : '（本条不计数）'}${ownerSpeaks ? '（主人不占额度）' : ''}`)
 
+  // At this point original reply admission, media choice, mute and quota
+  // checks have already run. The SDK observation doesn't own either reply.
+  try {
+    const carrier=astrbotMediaAuthority(data,target)
+    if(carrier&&!carrier.transient)void ASTR_PLUGINS.offerTextWaitAttachment({packet:data,current:carrier.current}).catch(()=>{})
+  } catch {}
   // 三层看图的语气和用意由第二层提供，不另用文字分析器猜图。
   const verdict = target._flashImageTurn ? { tone: 'sincere', search: '', learn: '', score: 0 }
     : await analyze(target.text, !!target.opponent, !memoryScope(target).startsWith('group:'))
@@ -11828,9 +11998,9 @@ if (!INSTALL) startServiceOnce('voiceIdle', function startVoiceIdleWatch() {
       const p = pending.get(String(d.echo))
       if (p.socket !== runtimeSocket) return
       pending.delete(String(d.echo))
-      if (p.rawQzone) {
+      if (p.rawQzone || p.rawManagement) {
         if (currentReleaseSocket() === runtimeSocket) p.resolve(d)
-        else p.reject(Error('说说连接租约已失效。'))
+        else p.reject(Error(p.rawQzone?'说说连接租约已失效。':'群管理连接租约已失效。'))
         return
       }
       if (oneBotSucceeded(d)) p.resolve(d)
@@ -12388,6 +12558,7 @@ function makeAtoriOwnerRuntime() {
     } catch { return [] }
   }
   const bridge = createLegacyLink({
+    onAdmittedText: ASTR_PLUGINS ? astrbotOfferMediaWaitText : undefined,
     preparePluginWait: ASTR_PLUGINS ? astrbotPrepareTextWait : undefined,
     preparePluginRequest: ASTR_PLUGINS ? astrbotPreparePlainRequest : undefined,
     dispatchStructured: ASTR_PLUGINS ? astrbotDispatchStructured : undefined,
@@ -13204,6 +13375,7 @@ function makeAtoriOwnerRuntime() {
       const currentPeer = () => allowedPrivateChats() && allowedPrivatePeer(uid) && live() && atoriRuntimeLogin === login && !AUTONOMY_CONTROL.paused()
       const attentionRefs = new Map()
       const link = createLegacyLink({
+        onAdmittedText: ASTR_PLUGINS ? astrbotOfferMediaWaitText : undefined,
         preparePluginWait: ASTR_PLUGINS ? astrbotPrepareTextWait : undefined,
         preparePluginRequest: ASTR_PLUGINS ? astrbotPreparePlainRequest : undefined,
     dispatchStructured: ASTR_PLUGINS ? astrbotDispatchStructured : undefined,
@@ -13409,7 +13581,7 @@ function makeAtoriOwnerRuntime() {
       grantGroupMemory(identity.account, identity.groupId, identity.peer)
       return groupMemory()?.open(identity, options)
     } },
-      prepare(anchor, texts) {
+      prepare(anchor, texts, entries) {
         const completion = verifiedCompletion(true), outputTokens = 600
         const persona = loadPersona(texts.at(-1), null, { publicCore: true })
         if (!completion || !persona) return null
@@ -13426,7 +13598,7 @@ function makeAtoriOwnerRuntime() {
         return { baseSystem, outputTokens, inputBytes: completion.messageBudget(outputTokens) - (qzAction ? 768 : 256),
           ...(qzAction ? { effectTools: qzAction.tools, effectInvoke: qzAction.invoke } : {}),
           replyAngle: allowedGroups() ? { relationship: publicOwner ? 'public-owner' : 'public-peer' } : null,
-          ...(ASTR_PLUGINS ? { preparePluginRequest: options => astrbotPreparePlainRequest(anchor.packet, texts, options) } : {}),
+          ...(ASTR_PLUGINS ? { preparePluginRequest: options => astrbotPreparePlainRequest(anchor.packet, texts, options, entries.map(row=>row.packet)) } : {}),
           complete: completion, fitsRequest: completion.fitsRequest }
       },
       canSend: groupMaySend,
@@ -13656,6 +13828,7 @@ function makeAtoriOwnerRuntime() {
     if (!broad && groupTextNeedsLegacyVision({ named: isNamed, items, target, selfId: account, explicitOnly: false, glanceRate: cfg.vision?.glanceRate ?? 0.3, now: Date.now(),
       sourceCurrent: row => !row._replySourceRevoked && !isForgotten(FORGET_FILE, String(row.msgId || '')) })) return decline('image_request')
     if (d._groupReaderDecision?.recipient !== 'bot') return stayScoped('no_bot_address_proof')
+    let mixedFollowCurrent
     const admitted = groupBridge.admit(d, target, (source, session) => {
       const { groupId, author: peer, id: eventId, at, text } = source
       const opts = scopeOptions(), decision = d._groupReaderDecision, original = d._p3Decision, scope = d._cleanScope
@@ -13686,8 +13859,10 @@ function makeAtoriOwnerRuntime() {
       const route = { current, epoch, epochCurrent: () => Number(groupPeerEpoch[epochKey] || 0) === epoch, reason, countIt, evidenceIds, topicIds, session,
         directAddress: ['at_self', 'direct_vocative'].includes(kind) }
       if (!groupMaySend({ source, target, route }, [{ source, target, route }])) return null
+      if(!source.callOnly)mixedFollowCurrent=current
       return route
     })
+    if(admitted&&mixedFollowCurrent)try{astrbotOfferMediaWaitText(d,target,mixedFollowCurrent)}catch{}
     if (admitted && bareMention) log('[Runtime] 群接入', JSON.stringify({ group: input.gid, event: input.id, route: reason, result: 'runtime_mention' }))
     return admitted || stayScoped('source_scope_or_capacity')
   }

@@ -2,13 +2,20 @@
 // AstrBot host. The model request is data for the *configured* model service;
 // it is not an arbitrary HTTP or tool-execution gateway.
 import WebSocket from 'ws'
-import { randomBytes } from 'node:crypto'
-import { SCOPED_READ_PROTOCOL, SCOPED_READS, observedReadWitness, planScopedRead } from './portable-astrbot-reads.mjs'
-import { COMMAND_REPLY_PROTOCOL, COMMAND_SEND_LIMIT, planNativeCommandSend, planConfiguredSessionSend, nativeSendProof } from './portable-astrbot-send.mjs'
+import { createHash, randomBytes } from 'node:crypto'
+import { GROUP_FILE_READS, SCOPED_READ_PROTOCOL, SCOPED_READS, observedReadWitness, planScopedRead, planScopedSingleForward } from './portable-astrbot-reads.mjs'
+import { COMMAND_REPLY_PROTOCOL, COMMAND_FILE_PROTOCOL, GROUP_FILES_PROTOCOL, GROUP_FOLDER_CREATE_PROTOCOL, SINGLE_FORWARD_PROTOCOL, COMMAND_SEND_LIMIT,
+  commandFileAction, commandFolderCreationAction, commandSingleForwardAction, planGroupFolderCreation, nativeGroupFolderProof, planNativeCommandSend,
+  planNativeFileUpload, planConfiguredSessionSend, nativeSendProof, nativeFileUploadProof } from './portable-astrbot-send.mjs'
 import { CONFIGURED_SESSION_PROTOCOL } from './portable-astrbot-bg-send.mjs'
+import { COMMAND_MANAGEMENT_PROTOCOL, acceptedGroupManagement, commandManagementAction, planNativeGroupManagement } from './portable-astrbot-management.mjs'
 import { INBOUND_COMPONENT_PROTOCOL, OBSERVED_MEDIA_ACTION, projectMessageSegment } from './portable-astrbot-inbound.mjs'
 
 const PROTOCOL='napatri-runtime-v1'
+export const MODEL_BOOT_PROTOCOL='napatri-model-first-v1'
+export const CONVERSATION_VIEW_PROTOCOL='napatri-sdk-conversation-view-v1'
+const sameIdentity=(expected,received)=>Array.isArray(received)&&expected.length===received.length&&expected.every((value,index)=>value===received[index])
+const QQ_ID=/^[1-9][0-9]{4,19}$/u
 const ONEBOT_PROTOCOL='napatri-onebot-v1'
 const INGRESS_PROTOCOL='napatri-native-ingress-v1'
 const OBSERVER_PROTOCOL='napatri-observer-retention-v1'
@@ -45,9 +52,16 @@ export function projectNativeIngressPacket(packet, account, {rich=false}={}){
 }
 
 export function createNativeRuntimeLink({binding,identity,describe,requestModel,currentOneBot=()=>null,readOneBot=async()=>null,
-  deliverConfiguredSession,log=()=>{},socketFactory=(url,options)=>new WebSocket(url,options)}){
+  deliverConfiguredSession,commandFileProtocol,groupFilesProtocol,groupFolderCreateProtocol,singleForwardProtocol,commandManagementProtocol,modelBootProtocol,log=()=>{},socketFactory=(url,options)=>new WebSocket(url,options)}){
+  const modelBootOffered=modelBootProtocol===MODEL_BOOT_PROTOCOL
+  const commandFileOffered=commandFileProtocol===COMMAND_FILE_PROTOCOL
+  const groupFilesOffered=commandFileOffered&&groupFilesProtocol===GROUP_FILES_PROTOCOL
+  const mkdirOffered=groupFilesOffered&&groupFolderCreateProtocol===GROUP_FOLDER_CREATE_PROTOCOL
+  const singleForwardOffered=singleForwardProtocol===SINGLE_FORWARD_PROTOCOL
+  const commandManagementOffered=commandManagementProtocol===COMMAND_MANAGEMENT_PROTOCOL
   let socket=null,connection=null,timer=null,closed=false,connecting=false,platformLease=null,mediaActive=0
   const observations=new WeakMap()
+  let observedOrder=0
   const logState=text=>{try{log('[AstrBot Runtime] '+text)}catch{}}
   function schedule(ms=1600){
     if(closed||timer)return
@@ -76,7 +90,13 @@ export function createNativeRuntimeLink({binding,identity,describe,requestModel,
     clearTimeout(state.platformTimer);state.platformTimer=null
     releaseEvents(state);state.readScopes.clear();state.commandReplies.clear();state.observerGrants.clear();state.platformAck=null
     const lease=livePlatform()
-    void send(state.socket,{kind:'onebot_state',lease:lease?.id??null}).catch(()=>{})
+    let identity
+    if(lease&&state.modelBootSupported){
+      const {account,owner=''}=describe()
+      if(typeof account!=='string'||!QQ_ID.test(account)||typeof owner!=='string'||(owner&&(!QQ_ID.test(owner)||owner===account)))return
+      identity={account,owner}
+    }
+    void send(state.socket,{kind:'onebot_state',lease:lease?.id??null,...(identity?{identity}:{})}).catch(()=>{})
     // A temporary timeout is not a disable switch. Reannounce only the current
     // verified socket, never replay a message or grant a different account.
     if(lease){state.platformTimer=setTimeout(()=>syncOneBot(state),9000);state.platformTimer.unref?.()}
@@ -108,7 +128,8 @@ export function createNativeRuntimeLink({binding,identity,describe,requestModel,
       if(PLATFORM_READS.has(action)){
         const data=await readOneBot(action,lease.socket)
         if(data&&typeof data==='object'&&!Array.isArray(data))result={ok:true,data}
-      }else if(state.scopedReadSupported&&(SCOPED_READS.has(action)||state.richIngressSupported&&action===OBSERVED_MEDIA_ACTION)&&state.platformAck===lease.id){
+      }else if(state.scopedReadSupported&&(SCOPED_READS.has(action)||state.richIngressSupported&&action===OBSERVED_MEDIA_ACTION)&&
+          (!GROUP_FILE_READS.has(action)||state.groupFilesSupported)&&state.platformAck===lease.id){
         const caller=currentReadScope(state,frame.scope), plan=planScopedRead(action,frame.params,caller,state.readScopes.values())
         const grant=action===OBSERVED_MEDIA_ACTION?state.observerGrants.get(frame.scope):null
         const current=()=>!!caller&&currentReadScope(state,frame.scope)===caller&&connection===state&&livePlatform()===lease&&state.platformAck===lease.id&&
@@ -135,7 +156,8 @@ export function createNativeRuntimeLink({binding,identity,describe,requestModel,
     const row=state.observerGrants.get(source)
     let allowed=false
     const purpose=frame.purpose??'observation'
-    if(row?.lease===lease&&row.purpose===purpose&&row.acknowledged&&row.until>Date.now()&&row.remaining>0&&!row.seen.has(id)&&
+    const sameConversation=!row?.conversationIdentity||sameIdentity(row.conversationIdentity,frame.conversationIdentity)
+    if(row?.lease===lease&&row.purpose===purpose&&sameConversation&&row.acknowledged&&row.until>Date.now()&&row.remaining>0&&!row.seen.has(id)&&
       (!row.mediaIdentity||Array.isArray(frame.mediaIdentity)&&frame.mediaIdentity.length===row.mediaIdentity.length&&
         row.mediaIdentity.every((value,index)=>value===frame.mediaIdentity[index]))){
       row.remaining--;row.seen.add(id)
@@ -151,8 +173,9 @@ export function createNativeRuntimeLink({binding,identity,describe,requestModel,
     const rich=state.richIngressSupported&&canRetain===true&&typeof recheckRetention==='function'
     const projected=projectNativeIngressPacket(packet,describe().account,{rich})
     if(!projected||observations.has(packet))return false
-    const id=randomBytes(16).toString('hex'), {promise,resolve}=Promise.withResolvers()
-    const witness=state.scopedReadSupported?observedReadWitness(projected,canRetain):null
+    const id=randomBytes(16).toString('hex'), {promise,resolve}=Promise.withResolvers(), order=++observedOrder
+    const sourceWitness=state.scopedReadSupported?observedReadWitness(projected,canRetain):null
+    const witness=sourceWitness&&Object.freeze({...sourceWitness,order})
     if(witness)rememberReadScope(state,id,witness)
     const observeNotice=rich&&projected.post_type==='notice'
     // A recall only grants its control metadata; don't relay the withdrawn
@@ -170,7 +193,7 @@ export function createNativeRuntimeLink({binding,identity,describe,requestModel,
       }
     }
     const structured=rich&&projected.post_type==='message'&&projected.message.some(part=>!['text','at'].includes(part.type))?projected:null
-    const row={state,lease,resolve,promise,structured,readScope:witness?id:'',timer:setTimeout(()=>finishEvent(state,id),850)};row.timer.unref?.()
+    const row={state,lease,order,resolve,promise,structured,readScope:witness?id:'',timer:setTimeout(()=>finishEvent(state,id),850)};row.timer.unref?.()
     state.inbound.set(id,row);observations.set(packet,row)
     void send(state.socket,{kind:'onebot_ingress',id,lease:lease.id,packet:projected,canRetain:canRetain===true,
       ...(witness?{readScope:id}:{}),...(observerGrant?{observerGrant:true}:{}),...(observeNotice&&observerGrant?{noticeObservation:true}:{}),
@@ -219,7 +242,61 @@ export function createNativeRuntimeLink({binding,identity,describe,requestModel,
       recheck:()=>nativeEvent(instance,packet,{structured:true})?.readScope===native.readScope&&current()===true})
     return {native:{...native,mediaScope:scope},close:()=>state.observerGrants.delete(scope)}
   }
-  function openWaitGrants(instance,packets,current){
+  function openMixedWaitGrant(instance,packet,anchorPacket,window,current,{attachment=false,last=anchorPacket}={}){
+    const state=connection,lease=livePlatform(),native=nativeEvent(instance,packet,{structured:attachment})
+    const anchor=nativeEvent(instance,anchorPacket,{structured:!attachment})
+    const follow=native?.readScope&&currentReadScope(state,native.readScope), first=anchor?.readScope&&currentReadScope(state,anchor.readScope)
+    const order=observations.get(packet)?.order, prior=observations.get(last)?.order
+    if(!state?.observerSupported||!lease||typeof window!=='string'||!REQUEST_ID.test(window)||!follow?.canRetain||!first?.canRetain||
+       follow.kind!==first.kind||follow.account!==first.account||follow.actor!==first.actor||follow.peer!==first.peer||follow.group!==first.group||
+       follow.message===first.message||first.time>0&&follow.time>0&&follow.time<first.time||
+       !Number.isSafeInteger(order)||!Number.isSafeInteger(prior)||order<=prior||
+       typeof current!=='function'||current()!==true||state.observerGrants.size>=512)return null
+    const scope=randomBytes(16).toString('hex')
+    state.observerGrants.set(scope,{lease,purpose:attachment?'sdk-waiter':'media-wait-text',until:Date.now()+(attachment?2500:1300),remaining:1,acknowledged:true,seen:new Set(),
+      mediaIdentity:[native.readScope,follow.kind,follow.account,follow.actor,follow.group,follow.message,first.message,window],
+      recheck:()=>current()===true&&currentReadScope(state,native.readScope)===follow&&currentReadScope(state,anchor.readScope)===first})
+    return {native:{...native,[attachment?'waiterScope':'mixedTextScope']:scope},anchor:first.message,close:()=>state.observerGrants.delete(scope)}
+  }
+  function openPlainToolGrant(instance, packet, current){
+    const state=connection,lease=livePlatform(),native=nativeEvent(instance,packet)
+    const observed=native?.readScope&&currentReadScope(state,native.readScope)
+    if(!state?.observerSupported||!lease||observed?.canRetain!==true||typeof current!=='function'||current()!==true||
+       state.observerGrants.size>=512)return null
+    const scope=randomBytes(16).toString('hex')
+    const mediaIdentity=[native.readScope,...['message_type','self_id','user_id','group_id','message_id'].map(key=>String(native.packet[key]??''))]
+    state.observerGrants.set(scope,{lease,purpose:'reply-tools',mediaIdentity,until:Date.now()+24_000,remaining:8,
+      acknowledged:true,seen:new Set(),recheck:()=>livePlatform()===lease&&connection===state&&
+        currentReadScope(state,native.readScope)===observed&&current()===true})
+    return {scope,close:()=>state.observerGrants.delete(scope)}
+  }
+  function openConversationGrant(instance,packet,view,current,previous=false){
+    const state=connection,lease=livePlatform(), native=nativeEvent(instance,packet)
+    const observed=native?.readScope&&currentReadScope(state,native.readScope)
+    const address=view?.address, group=native?.packet.message_type==='group'?String(native.packet.group_id??''):''
+    const allowed=()=>current()===true&&view.current()===true&&currentReadScope(state,native.readScope)===observed
+    if(!state?.observerSupported||!lease||!native||!['private','group'].includes(native.packet.message_type)||
+       observed?.kind!==native.packet.message_type||observed?.canRetain!==true||observed.actor!==String(native.packet.user_id)||
+       (previous&&group)||observed.message!==String(native.packet.message_id)||observed.group!==group||
+       address?.account!==observed.account||address.actor!==observed.actor||address.group!==group||
+       typeof view?.current!=='function'||!Array.isArray(view.history)||view.history.length<2||view.history.length>12||
+       view.history.length%2||state.observerGrants.size>=512||!allowed())return null
+    const history=[]
+    for(const [i,row] of view.history.entries()){
+      const role=i%2?'assistant':'user'
+      if(row?.role!==role||typeof row.content!=='string'||!row.content.trim()||row.content.includes('\0')||row.content.length>12000)return null
+      history.push({role,content:row.content})
+    }
+    const body=JSON.stringify(history)
+    if(Buffer.byteLength(body,'utf8')>12000)return null
+    const scope=randomBytes(16).toString('hex'),digest=createHash('sha256').update(body,'utf8').digest('hex')
+    const conversationIdentity=previous?[native.readScope,observed.account,observed.actor,observed.message,digest]:
+      [native.readScope,observed.account,observed.actor,observed.group,observed.message,digest]
+    state.observerGrants.set(scope,{lease,purpose:'conversation-view',conversationIdentity,
+      until:Date.now()+4000,remaining:64,acknowledged:true,seen:new Set(),recheck:()=>livePlatform()===lease&&connection===state&&allowed()})
+    return {payload:{scope,history,...(previous?{}:{bindGroup:true})},close:()=>state.observerGrants.delete(scope)}
+  }
+  function openWaitGrants(instance,packets,current,{sdkWaiter=false}={}){
     const state=connection,lease=livePlatform()
     if(!state?.observerSupported||!lease||state.instance!==instance||state.platformAck!==lease.id||
       typeof current!=='function'||current()!==true||!Array.isArray(packets)||!packets.length||packets.length>8)return null
@@ -231,26 +308,38 @@ export function createNativeRuntimeLink({binding,identity,describe,requestModel,
           p.message!==String(members[i].packet.message_id)||members[i].packet.message_type!==first.kind))return null
     const now=Date.now()
     for(const [key,grant] of state.observerGrants){if(grant.until>now)break;state.observerGrants.delete(key)}
-    if(state.observerGrants.size+members.length>512)return null
-    // The normal observation grant is deliberately brief. At the actual,
-    // later Runtime selection point issue a different one-use proof for
-    // each original admitted packet, with the original grant rechecked.
-    const scoped=members.map(row=>{
-      const waitScope=randomBytes(16).toString('hex')
+    if(state.observerGrants.size+members.length*(sdkWaiter?2:1)>512)return null
+    // Acceptance and actual handoff are different operations. The second
+    // proof is bound to the exact source and becomes usable only after the
+    // original waiting proof is accepted. Neither can grant a write.
+    const scoped=members.map((row,i)=>{
+      const waitScope=randomBytes(16).toString('hex'),proof=proofs[i]
+      const live=()=>currentReadScope(state,row.readScope)===proof&&proof.canRetain===true&&current()===true
+      let admitted=false
       state.observerGrants.set(waitScope,{lease,purpose:'waiting',until:now+8000,remaining:1,acknowledged:true,seen:new Set(),
-        recheck:()=>currentReadScope(state,row.readScope)?.canRetain===true&&current()===true})
-      return {...row,waitScope}
+        recheck:()=>{admitted=live();return admitted}})
+      if(!sdkWaiter)return {...row,waitScope}
+      const waiterScope=randomBytes(16).toString('hex')
+      state.observerGrants.set(waiterScope,{lease,purpose:'sdk-waiter',until:now+8000,remaining:16,acknowledged:true,seen:new Set(),
+        mediaIdentity:[row.readScope,proof.kind,proof.account,proof.actor,proof.group,proof.message],
+        recheck:()=>admitted&&live()})
+      return {...row,waitScope,waiterScope}
     })
-    return {members:scoped,close:()=>{for(const row of scoped)state.observerGrants.delete(row.waitScope)}}
+    return {members:scoped,close:()=>{for(const row of scoped){
+      state.observerGrants.delete(row.waitScope)
+      if(row.waiterScope)state.observerGrants.delete(row.waiterScope)
+    }}}
   }
-  function openCommandReply({instance,packet,current,deliver,canAtAll,canCrossGroup}){
+  function openCommandReply({instance,packet,current,deliver,manage,forward,canAtAll,canCrossGroup}){
     const state=connection,lease=livePlatform()
     // Only called by the original replyFlow after it accepts a command. Merely
     // observing a message does not grant this ticket or a platform write.
     if(!state?.commandReplySupported||!lease||state.instance!==instance||state.platformAck!==lease.id||
       state.commandReplies.size>=16||typeof deliver!=='function'||typeof current!=='function'||current()!==true)return null
     const ticket=randomBytes(16).toString('hex'),expires=Date.now()+31_000
-    const row={source:select(packet,['message_type','self_id','user_id','group_id','message_id']),next:1,attempted:false,inFlight:false,uncertain:false,deliver,canAtAll,canCrossGroup}
+    const readScope=nativeEvent(instance,packet)?.readScope
+    const row={source:select(packet,['message_type','self_id','user_id','group_id','message_id']),readScope,next:1,attempted:false,inFlight:false,uncertain:false,
+      files:new Set(),folders:new Set(),forwarded:new Set(),forwardReceipts:new Set(),deliver,manage,forward,canAtAll,canCrossGroup}
     row.live=()=>{
       try{return Date.now()<expires&&connection===state&&livePlatform()===lease&&state.platformAck===lease.id&&state.commandReplies.get(ticket)===row&&current()===true}
       catch{return false}
@@ -266,20 +355,71 @@ export function createNativeRuntimeLink({binding,identity,describe,requestModel,
     let result={state:'denied'}
     if(row?.live()&&!row.inFlight&&!row.uncertain&&sequence===row.next&&sequence<=COMMAND_SEND_LIMIT){
       row.next++;row.inFlight=true
+      let attempted=false
+      const begin=()=>{if(!row.live()||attempted)throw Error('original command no longer current');attempted=row.attempted=true}
       try{
-        const payload=planNativeCommandSend(action,frame.params,row.source,{
-          canAtAll:row.canAtAll?.()===true,canCrossGroup:row.canCrossGroup,
-        })
-        if(payload&&row.live()){
-          row.attempted=true
-          const receipt=await row.deliver(payload,row.live)
-          const proof=receipt?.state==='confirmed'?nativeSendProof(receipt.data):null
-          result=proof?{state:'confirmed',data:proof}
-            :receipt?.state==='rejected'?{state:'rejected'}:{state:'unconfirmed'}
-          if(result.state==='unconfirmed')row.uncertain=true
+        if(commandSingleForwardAction(action)){
+          const caller=currentReadScope(state,row.readScope)
+          const plan=state.singleForwardSupported&&typeof row.forward==='function'?
+            planScopedSingleForward(action,frame.params,row.source,caller,state.readScopes.values()):null
+          const live=()=>plan&&row.live()&&currentReadScope(state,row.readScope)===caller&&
+            plan.read.proof.expires>Date.now()&&[...state.readScopes.values()].includes(plan.read.proof)
+          if(plan&&!row.forwarded.has(plan.forwarded)&&live()){
+            const receipt=await row.forward(plan,live,()=>{
+              if(!live())throw Error('original forward source no longer current')
+              begin();row.forwarded.add(plan.forwarded)
+            })
+            if(attempted){
+              const proof=receipt?.state==='confirmed'?nativeSendProof(receipt.data):null
+              const mid=String(proof?.message_id??'')
+              if(live()&&mid&&mid!==plan.command&&mid!==plan.forwarded&&!row.forwardReceipts.has(mid)){
+                row.forwardReceipts.add(mid);result={state:'confirmed',data:{message_id:proof.message_id}}
+              }else if(live()&&receipt?.state==='acknowledged'&&receipt.data==null)result={state:'acknowledged'}
+              else if(live()&&receipt?.state==='rejected'&&Number.isSafeInteger(receipt.retcode)&&receipt.retcode!==0)
+                result={state:'rejected',retcode:receipt.retcode}
+              else result={state:'unconfirmed'}
+            }
+          }
+        }else if(commandFolderCreationAction(action)){
+          const payload=state.groupFolderCreateSupported?planGroupFolderCreation(frame.params,row.source):null
+          if(payload&&row.live()){
+            begin()
+            const receipt=await row.deliver(payload,row.live,action)
+            const proof=receipt?.state==='confirmed'?nativeGroupFolderProof(receipt.data,payload.parent_id):null
+            if(proof&&row.live()&&!row.folders.has(proof.folder_id)){
+              row.folders.add(proof.folder_id)
+              result={state:'confirmed',data:proof}
+            }else result=row.live()&&receipt?.state==='rejected'&&Number.isSafeInteger(receipt.retcode)&&receipt.retcode!==0
+              ?{state:'rejected',retcode:receipt.retcode}:{state:'unconfirmed'}
+          }
+        }else if(commandManagementAction(action)){
+          const plan=state.commandManagementSupported&&typeof row.manage==='function'?
+            planNativeGroupManagement(action,frame.params,row.source,row.canCrossGroup):null
+          if(plan&&row.live()){
+            const receipt=await row.manage(plan,row.live,begin)
+            if(attempted)result=!row.live()?{state:'unconfirmed'}:
+              receipt?.state==='confirmed'&&acceptedGroupManagement(action,receipt.data)?{state:'confirmed',data:receipt.data}:
+              receipt?.state==='rejected'&&Number.isSafeInteger(receipt.retcode)&&receipt.retcode!==0?
+                {state:'rejected',retcode:receipt.retcode}:{state:'unconfirmed'}
+          }
+        }else{
+          const uploading=commandFileAction(action)
+          const payload=uploading?(state.commandFileSupported?planNativeFileUpload(action,frame.params,row.source,{fileFolders:state.groupFilesSupported}):null):
+            planNativeCommandSend(action,frame.params,row.source,{canAtAll:row.canAtAll?.()===true,canCrossGroup:row.canCrossGroup})
+          if(payload&&row.live()){
+            begin()
+            const receipt=await row.deliver(payload,row.live,uploading?action:undefined)
+            let proof=receipt?.state==='confirmed'?(uploading?nativeFileUploadProof(receipt.data):nativeSendProof(receipt.data)):null
+            if(uploading&&proof){
+              if(!row.live()||row.files.has(proof.file_id))proof=null
+              else row.files.add(proof.file_id)
+            }
+            result=proof?{state:'confirmed',data:proof}
+              :receipt?.state==='rejected'?{state:'rejected'}:{state:'unconfirmed'}
+          }
         }
-      }catch{if(row.attempted){row.uncertain=true;result={state:'unconfirmed'}}}
-      finally{row.inFlight=false}
+      }catch{if(attempted)result={state:'unconfirmed'}}
+      finally{if(result.state==='unconfirmed')row.uncertain=true;row.inFlight=false}
     }
     if(connection===state&&livePlatform()===lease)await send(state.socket,{kind:'onebot_command_result',id,lease:lease.id,result}).catch(()=>{})
   }
@@ -352,12 +492,15 @@ export function createNativeRuntimeLink({binding,identity,describe,requestModel,
     try{
       const bound=binding(),host=bound&&await identity(bound)
       if(closed||!bound||!host?.nativeRuntime||binding()?.instance!==bound.instance){schedule();return}
+      // An older host can still be used once the platform account is known;
+      // don't keep attempting an empty identity against its legacy contract.
+      if(modelBootOffered&&!describe().account&&host.nativeRuntime.modelBootProtocol!==MODEL_BOOT_PROTOCOL){schedule();return}
       const ws=socketFactory('ws://127.0.0.1:'+bound.port+'/runtime',{
         headers:{authorization:'Bearer '+bound.token},handshakeTimeout:6000,maxPayload:MAX_FRAME,perMessageDeflate:false,
       })
       const state={socket:ws,instance:bound.instance,ready:false,requests:new Map(),reads:new Set(),seen:new Set(),handshake:null,
         inbound:new Map(),readScopes:new Map(),commandReplies:new Map(),observerGrants:new Map(),lastConfiguredSequence:0,ingressSupported:false,scopedReadSupported:false,
-        commandReplySupported:false,observerSupported:false,richIngressSupported:false,configuredSessionSupported:false,noticeSessionSupported:false,oneBotSupported:false,platformAck:null,platformTimer:null}
+        commandReplySupported:false,commandFileSupported:false,groupFilesSupported:false,groupFolderCreateSupported:false,singleForwardSupported:false,commandManagementSupported:false,modelBootSupported:false,observerSupported:false,richIngressSupported:false,configuredSessionSupported:false,noticeSessionSupported:false,oneBotSupported:false,platformAck:null,platformTimer:null}
       socket=ws;connection=state
       const disconnect=()=>{
         if(socket!==ws)return
@@ -370,8 +513,13 @@ export function createNativeRuntimeLink({binding,identity,describe,requestModel,
       ws.once('open',()=>{
         if(ws!==socket)return
         state.handshake=setTimeout(()=>{if(!state.ready)try{ws.terminate()}catch{}},9000);state.handshake.unref?.()
-        try{void send(ws,{kind:'hello',protocol:PROTOCOL,...describe(),
-          ...(typeof deliverConfiguredSession==='function'?{configuredSessionProtocol:CONFIGURED_SESSION_PROTOCOL}:{})}).catch(()=>ws.terminate())}catch{ws.terminate()}
+        try{void send(ws,{kind:'hello',protocol:PROTOCOL,...describe(),commandFileProtocol:commandFileOffered?COMMAND_FILE_PROTOCOL:undefined,
+          ...(modelBootOffered?{modelBootProtocol:MODEL_BOOT_PROTOCOL}:{}),
+           ...(groupFilesOffered?{groupFilesProtocol:GROUP_FILES_PROTOCOL}:{}),
+           ...(mkdirOffered?{groupFolderCreateProtocol:GROUP_FOLDER_CREATE_PROTOCOL}:{}),
+           ...(singleForwardOffered?{singleForwardProtocol:SINGLE_FORWARD_PROTOCOL}:{}),
+           ...(commandManagementOffered?{commandManagementProtocol:COMMAND_MANAGEMENT_PROTOCOL}:{}),
+           ...(typeof deliverConfiguredSession==='function'?{configuredSessionProtocol:CONFIGURED_SESSION_PROTOCOL}:{})}).catch(()=>ws.terminate())}catch{ws.terminate()}
       })
       ws.on('message',(data,isBinary)=>{
         if(ws!==socket||isBinary)return
@@ -380,12 +528,18 @@ export function createNativeRuntimeLink({binding,identity,describe,requestModel,
         if(frame.kind==='ready'&&frame.protocol===PROTOCOL){
           if(state.ready)return
           state.ready=true;clearTimeout(state.handshake);logState('原生模型 Provider 已连接')
+          state.modelBootSupported=modelBootOffered&&frame.modelBootProtocol===MODEL_BOOT_PROTOCOL
           state.oneBotSupported=frame.oneBotProtocol===ONEBOT_PROTOCOL
           state.ingressSupported=state.oneBotSupported&&frame.ingressProtocol===INGRESS_PROTOCOL
           state.observerSupported=state.ingressSupported&&frame.observerProtocol===OBSERVER_PROTOCOL
           state.richIngressSupported=state.observerSupported&&frame.inboundComponentProtocol===INBOUND_COMPONENT_PROTOCOL
           state.scopedReadSupported=state.ingressSupported&&frame.scopedReadProtocol===SCOPED_READ_PROTOCOL
           state.commandReplySupported=state.oneBotSupported&&frame.commandReplyProtocol===COMMAND_REPLY_PROTOCOL
+          state.singleForwardSupported=singleForwardOffered&&state.commandReplySupported&&state.scopedReadSupported&&frame.singleForwardProtocol===SINGLE_FORWARD_PROTOCOL
+          state.commandFileSupported=commandFileOffered&&state.commandReplySupported&&frame.commandFileProtocol===COMMAND_FILE_PROTOCOL
+          state.groupFilesSupported=groupFilesOffered&&state.commandFileSupported&&state.scopedReadSupported&&frame.groupFilesProtocol===GROUP_FILES_PROTOCOL
+          state.groupFolderCreateSupported=mkdirOffered&&state.groupFilesSupported&&frame.groupFolderCreateProtocol===GROUP_FOLDER_CREATE_PROTOCOL
+          state.commandManagementSupported=commandManagementOffered&&state.commandReplySupported&&frame.commandManagementProtocol===COMMAND_MANAGEMENT_PROTOCOL
           state.configuredSessionSupported=state.oneBotSupported&&frame.configuredSessionProtocol===CONFIGURED_SESSION_PROTOCOL&&typeof deliverConfiguredSession==='function'
           state.noticeSessionSupported=state.configuredSessionSupported&&state.richIngressSupported&&frame.noticeSessionProtocol===NOTICE_SESSION_PROTOCOL
           syncOneBot(state)
@@ -428,5 +582,5 @@ export function createNativeRuntimeLink({binding,identity,describe,requestModel,
     if(ws)try{ws.close(1000,'NapAtri stopping')}catch{}
   }
   schedule(0)
-  return {close,ready:()=>connection?.ready===true,setOneBot,noteOneBotMeta,offerIngress,ingressStopped,nativeEvent,nativeCommand:nativeEvent,openWaitGrants,openReplyMediaGrant,openCommandReply}
+  return {close,ready:()=>connection?.ready===true,setOneBot,noteOneBotMeta,offerIngress,ingressStopped,nativeEvent,nativeCommand:nativeEvent,openWaitGrants,openReplyMediaGrant,openMixedWaitGrant,openPlainToolGrant,openConversationGrant,openCommandReply}
 }

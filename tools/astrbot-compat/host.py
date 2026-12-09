@@ -9,7 +9,8 @@ import os
 import re
 import secrets
 import sys
-from contextlib import aclosing
+from contextlib import aclosing, nullcontext
+from functools import wraps
 from pathlib import Path
 
 VERSION = "4.30.3"
@@ -55,6 +56,35 @@ def configure(root):
             json.dump({"platform": [], "provider": [], "dashboard": {"enable": False}, "log_level": "WARNING", "pypi_index_url": "https://pypi.org/simple"}, f)
 
 
+def bind_targeted_plugin_loader(manager, owned_tasks=None):
+    """Keep AstrBot's install transaction, but load with a fresh directory view."""
+    load = manager.load
+
+    @wraps(load)
+    async def load_with_fresh_imports(specified_module_path=None, specified_dir_name=None, ignore_version_check=False):
+        if specified_dir_name is not None:
+            # AstrBot calls this after moving the extracted package and awaiting
+            # dependencies. exFAT can leave data/plugins' mtime unchanged, so
+            # FileFinder would otherwise keep the pre-install directory listing.
+            importlib.invalidate_caches()
+        with owned_tasks.loading() if owned_tasks is not None else nullcontext():
+            success, error = await load(
+                specified_module_path=specified_module_path,
+                specified_dir_name=specified_dir_name,
+                ignore_version_check=ignore_version_check,
+            )
+        if success and specified_dir_name is not None and not any(
+            star.root_dir_name == specified_dir_name and not star.reserved
+            for star in manager.context.get_all_stars()
+        ):
+            # AstrBot can return True when the scanner matched no entry point.
+            # Keep its normal failed-install bookkeeping instead of claiming OK.
+            return False, "AstrBot 未登记目标插件，请检查它的入口文件和元数据。"
+        return success, error
+
+    manager.load = load_with_fresh_imports
+
+
 async def serve(root):
     from aiohttp import web
     from astrbot.api.event import AstrMessageEvent
@@ -72,29 +102,54 @@ async def serve(root):
     from astrbot.dashboard.services.plugin_service import PluginService, PluginServiceError
     # -I excludes the script directory; import only the bundled adapter here.
     sys.path.insert(0, str(Path(__file__).resolve().parent))
-    from native_views import NativePluginViews
+    from native_views import NativePluginViews, VIEW_LEASE_PROTOCOL
     from native_runtime import NativeRuntime
+    from native_provider_services import check_host_config
     from native_command_reply import UnsupportedCommandReply
     from native_command_discovery import PROTOCOL as COMMAND_DISCOVERY, declarations, select_command
     from native_hook_registry import current_hook, registered_hooks
+    from native_plugin_tasks import OwnedPluginTasks
 
-    lifecycle = AstrBotCoreLifecycle(LogBroker(), db_helper)
-    if lifecycle.astrbot_config.get("platform") or lifecycle.astrbot_config.get("provider"):
-        raise RuntimeError("NapAtri's plugin host must not be configured with another platform or model.")
+    class PluginHostLifecycle(AstrBotCoreLifecycle):
+        # The SDK assigns its manager before loading plugins. Bind this one
+        # host's Context then, so the official constructor/initialize scopes
+        # are still present when a plugin registers a coroutine.
+        @property
+        def plugin_manager(self):
+            return self._installed_plugin_manager
+
+        @plugin_manager.setter
+        def plugin_manager(self, manager):
+            self._installed_plugin_manager = manager
+            self.owned_plugin_tasks = OwnedPluginTasks(manager)
+
+    lifecycle = PluginHostLifecycle(LogBroker(), db_helper)
+    declared_services = check_host_config(lifecycle.astrbot_config)
     await lifecycle.initialize()
     manager = lifecycle.plugin_manager
+    bind_targeted_plugin_loader(manager, lifecycle.owned_plugin_tasks)
     plugins = PluginService(lifecycle, manager)
     plugin_config = ConfigFileService(lifecycle)
     native_views = NativePluginViews(lifecycle)
-    native_runtime = NativeRuntime(lifecycle)
+    terminate = manager._terminate_plugin  # Includes the existing owned-task cleanup.
 
-    async def retry_failed_plugins(rounds=2):
+    @wraps(terminate)
+    async def terminate_with_view_revoke(plugin):
+        with native_views.retiring_plugin(plugin):
+            return await terminate(plugin)
+
+    manager._terminate_plugin = terminate_with_view_revoke
+    native_runtime = NativeRuntime(lifecycle, declared_services=declared_services)
+
+    async def retry_failed_plugins(rounds=2, base_delay=0.8):
         """NapAtri: tolerate plugin files/deps settling just after an install."""
         for attempt in range(rounds):
             names = [name for name in list(getattr(manager, "failed_plugin_dict", {}))]
             if not names:
                 return
-            await asyncio.sleep(0.8 * (attempt + 1))
+            await asyncio.sleep(base_delay * (attempt + 1))
+            # 2026-12-08: a plugin dir may be newer than the importer's cache.
+            importlib.invalidate_caches()
             for name in names:
                 try:
                     await manager.reload_failed_plugin(name)
@@ -278,7 +333,7 @@ async def serve(root):
     async def identity(req):
         literal, regex = inventory_matcher()
         return web.json_response({"ok": True, "protocol": PROTOCOL, "version": VERSION, "instance": marker,
-                                  "nativeViews": True, "nativeRuntime": native_runtime.status(),
+                                  "nativeViews": True, "viewLeaseProtocol": VIEW_LEASE_PROTOCOL, "nativeRuntime": native_runtime.status(),
                                   "commandDiscovery": COMMAND_DISCOVERY, "sdkRegexCommands": len(regex),
                                   "commands": sorted("/" + n for n in literal)})
 
@@ -358,9 +413,9 @@ async def serve(root):
                         if not isinstance(repo, str) or len(repo) > 220 or not GITHUB.fullmatch(repo):
                             return web.json_response({"ok":False,"msg":"请选择市场条目，或填有效 GitHub 仓库。"}, status=400)
                         _, message = await plugins.install_plugin({"url":repo, "repository_transport":"github"})
-                    # NapAtri: the extractor may expose the directory before its
-                    # files/dependencies settle. Retry any failed load once here.
-                    await retry_failed_plugins()
+                elif action == "retry-failed":
+                    await retry_failed_plugins(rounds=3, base_delay=0.8)
+                    return web.json_response({"ok": True, "failed": sorted(getattr(manager, "failed_plugin_dict", {})), "plugins": await installed()})
                 else:
                     matches = [p for p in manager.context.get_all_stars() if p.plugin_id == pid and not p.reserved and p.root_dir_name]
                     if len(matches) != 1:
@@ -387,10 +442,6 @@ async def serve(root):
                         return web.json_response({"ok":False}, status=404)
                 return web.json_response({"ok":True,"msg":message,"plugins":await installed()})
             except PluginServiceError as error:
-                if action == "install":
-                    await retry_failed_plugins()
-                    if not getattr(manager, "failed_plugin_dict", {}):
-                        return web.json_response({"ok":True,"msg":"安装完成（加载重试成功）。","plugins":await installed()})
                 return web.json_response({"ok":False,"msg":getattr(error,"public_message",None) or "AstrBot 未确认该操作。"}, status=409)
             except Exception as error:
                 print("Management error:", action, type(error).__name__, flush=True)
@@ -412,8 +463,11 @@ async def serve(root):
     native_runtime.bind_address(port)
     bridge_file(root,"resume.json",{"protocol":PROTOCOL,"version":VERSION})
     bridge_file(root,"endpoint.json",{"protocol":PROTOCOL,"version":VERSION,"instance":marker,"pid":os.getpid(),"port":port,"token":key})
-    print(f"AstrBot {VERSION} plugin host ready (loopback only).", flush=True)
     try:
+        native_runtime.plugin_clock.activate()
+        lifecycle.owned_plugin_tasks.activate()
+        native_runtime.ready_hooks.start_host()
+        print(f"AstrBot {VERSION} plugin host ready (loopback only).", flush=True)
         await stop.wait()
     finally:
         (root/"endpoint.json").unlink(missing_ok=True)

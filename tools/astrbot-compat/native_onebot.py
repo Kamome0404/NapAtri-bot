@@ -23,12 +23,19 @@ from astrbot.core.platform.astr_message_event import current_message_event
 from astrbot.core.platform.platform import PlatformStatus
 from astrbot.core.platform.sources.aiocqhttp.aiocqhttp_message_event import AiocqhttpMessageEvent
 from astrbot.core.platform.sources.aiocqhttp.aiocqhttp_platform_adapter import AiocqhttpAdapter
+from astrbot.core.utils.plugin_scope import current_plugin_id
 
 from command_attachment import CommandAttachmentScope
+from native_group_management import ACTIONS as GROUP_ACTIONS, PROTOCOL as GROUP_ACTION_PROTOCOL, ManagementDenied, action_receipt, live_tool_actor
+from native_hook_registry import enabled_on_session
 from native_inbound_components import ACTION as OBSERVED_MEDIA_ACTION, sdk_attachment_result, structured_message
 from native_limits import read_limits
+from native_public_tools import source_links
 from native_session_send import session_target
-from native_command_reply import COMMAND_MODEL_READONLY, CommandReplySink, PROTOCOL as COMMAND_REPLY_PROTOCOL, SEND_ACTIONS, UnsupportedCommandReply
+from native_command_reply import (COMMAND_MODEL_READONLY, CommandReplySink, FILE_UPLOAD_ACTIONS, FILE_UPLOAD_PROTOCOL,
+                                  GROUP_FILE_READ_ACTIONS, GROUP_FILES_PROTOCOL, GROUP_FOLDER_CREATE_ACTION, GROUP_FOLDER_CREATE_PROTOCOL,
+                                  PROTOCOL as COMMAND_REPLY_PROTOCOL, SEND_ACTIONS, SINGLE_FORWARD_ACTIONS, SINGLE_FORWARD_PROTOCOL,
+                                  UnsupportedCommandReply, file_upload_proof, folder_creation_proof)
 
 
 PROTOCOL = "napatri-onebot-v1"
@@ -36,7 +43,7 @@ SCOPED_READ_PROTOCOL = "napatri-onebot-reads-v1"
 READ_ACTIONS = frozenset(("get_login_info", "get_status", "get_version_info"))
 ASSET_FILE_ACTIONS = frozenset(("get_image", "get_record", "get_file"))
 ASSET_READ_ACTIONS = ASSET_FILE_ACTIONS | frozenset(("get_forward_msg", "get_group_file_url", "get_private_file_url"))
-SCOPED_READ_ACTIONS = ASSET_READ_ACTIONS | frozenset(("get_group_list", "get_friend_list", "get_group_info", "get_group_member_info",
+SCOPED_READ_ACTIONS = ASSET_READ_ACTIONS | GROUP_FILE_READ_ACTIONS | frozenset(("get_group_list", "get_friend_list", "get_group_info", "get_group_member_info",
                                  "get_group_member_list", "get_msg", "get_group_msg_history", "get_friend_msg_history"))
 LEASE = re.compile(r"[a-f0-9]{32}\Z")
 QQ_ID = re.compile(r"[1-9][0-9]{4,19}\Z")
@@ -63,6 +70,34 @@ class VerifiedOneBotApi(AsyncApi):
             raise ApiNotAvailable("OneBot account is no longer current")
         if action in READ_ACTIONS and not params:
             return await self.binding.read(self.lease, action)
+        if action in GROUP_ACTIONS:
+            event = current_message_event.get()
+            sink = self.binding.command_replies.get(event) if event is not None else None
+            if (self.lease != self.binding.lease or not self.binding.group_management_ready or sink is None or not sink.active
+                    or COMMAND_MODEL_READONLY.get() and not live_tool_actor(event)):
+                raise ManagementDenied("This group action needs the original live native command")
+            return await sink.manage_group(action, params)
+        if action in SINGLE_FORWARD_ACTIONS:
+            event = current_message_event.get()
+            sink = self.binding.command_replies.get(event) if event is not None else None
+            if (COMMAND_MODEL_READONLY.get() or self.lease != self.binding.lease or not self.binding.single_forward_ready
+                    or not read_limits()["commandSend"] or sink is None or not sink.active):
+                raise ApiNotAvailable("Single forwarding needs the original admitted native command")
+            return await sink.forward_single(action,params)
+        if action == GROUP_FOLDER_CREATE_ACTION:
+            event = current_message_event.get()
+            sink = self.binding.command_replies.get(event) if event is not None else None
+            if (COMMAND_MODEL_READONLY.get() or self.lease != self.binding.lease or not self.binding.group_folder_create_ready
+                    or not read_limits()["commandSend"] or sink is None or not sink.active):
+                raise ApiNotAvailable("Folder creation needs the current admitted native group command")
+            return await sink.create_folder(params)
+        if action in FILE_UPLOAD_ACTIONS:
+            event = current_message_event.get()
+            sink = self.binding.command_replies.get(event) if event is not None else None
+            if (COMMAND_MODEL_READONLY.get() or self.lease != self.binding.lease or not self.binding.file_upload_ready
+                    or not read_limits()["commandSend"] or sink is None or not sink.active):
+                raise ApiNotAvailable("File upload needs this session's admitted command and original send permission")
+            return await sink.send_action(action, params)
         if action in SEND_ACTIONS:
             if COMMAND_MODEL_READONLY.get():
                 raise ApiNotAvailable("A command model callback does not own an additional send")
@@ -181,6 +216,7 @@ class NativeOneBotBinding:
         self.verified = False
         self.bindings = 0
         self.command_events = 0
+        self.projected_mentions = 0
         self.meta_events = 0
         self.read_ok = 0
         self.scoped_read_ok = 0
@@ -189,8 +225,53 @@ class NativeOneBotBinding:
         self.notice_replies = WeakKeyDictionary()
         self.last_group_read_scope = None
         self.command_replies = {}
+        self.command_public_sources = WeakKeyDictionary()
         self.sent_commands = self.confirmed_sends = 0
         self.session_receipts = self.forward_receipts = self.forward_handles = 0
+        self.single_forward_acks = self.single_forward_receipts = 0
+        self.command_file_receipts = self.group_management_receipts = 0
+        self.group_file_reads = self.folder_upload_receipts = self.folder_create_receipts = 0
+
+    @property
+    def file_upload_ready(self):
+        descriptor = self.runtime.descriptor
+        return bool(self.verified and descriptor and descriptor.get("commandFileProtocol") == FILE_UPLOAD_PROTOCOL)
+
+    @property
+    def group_files_negotiated(self):
+        descriptor = self.runtime.descriptor
+        return bool(descriptor and descriptor.get("groupFilesProtocol") == GROUP_FILES_PROTOCOL
+                    and descriptor.get("commandFileProtocol") == FILE_UPLOAD_PROTOCOL)
+
+    @property
+    def group_files_ready(self):
+        return self.file_upload_ready and self.group_files_negotiated
+
+    @property
+    def group_folder_create_negotiated(self):
+        return bool(self.group_files_negotiated and self.runtime.descriptor.get("groupFolderCreateProtocol") == GROUP_FOLDER_CREATE_PROTOCOL)
+
+    @property
+    def group_folder_create_ready(self):
+        return self.verified and self.group_folder_create_negotiated
+
+    @property
+    def single_forward_negotiated(self):
+        desc = self.runtime.descriptor
+        return bool(desc and desc.get("singleForwardProtocol") == SINGLE_FORWARD_PROTOCOL)
+
+    @property
+    def single_forward_ready(self):
+        return self.verified and self.single_forward_negotiated
+
+    @property
+    def group_management_negotiated(self):
+        descriptor = self.runtime.descriptor
+        return bool(descriptor and descriptor.get("commandManagementProtocol") == GROUP_ACTION_PROTOCOL)
+
+    @property
+    def group_management_ready(self):
+        return self.verified and self.group_management_negotiated
 
     def status(self):
         return {
@@ -198,15 +279,32 @@ class NativeOneBotBinding:
             "state": "verified" if self.verified else "verifying" if self.lease else "offline",
             "type": self.adapter.meta().name if self.verified else None,
             "bindings": self.bindings, "commandEvents": self.command_events,
+            "mentionProjection": "packet-without-eager-lookup-v1", "projectedMentionEvents": self.projected_mentions,
             "metaEvents": self.meta_events, "readReceipts": self.read_ok,
             "scopedReadReceipts": self.scoped_read_ok, "scopedReadActions": sorted(SCOPED_READ_ACTIONS),
             "assetReadProtocol": "napatri-observed-asset-reads-v1", "assetReadActions": sorted(ASSET_READ_ACTIONS),
             "assetReadReceipts": self.asset_read_ok,
             "commandReplyProtocol": COMMAND_REPLY_PROTOCOL, "nativeReplyCommands": self.sent_commands,
             "nativeReplyReceipts": self.confirmed_sends,
+            "commandFileProtocol": FILE_UPLOAD_PROTOCOL, "commandFileReady": self.file_upload_ready,
+            "commandFileActions": sorted(FILE_UPLOAD_ACTIONS) if self.file_upload_ready else [],
+            "commandFileReceipts": self.command_file_receipts,
+            "groupFilesProtocol": GROUP_FILES_PROTOCOL, "groupFilesNegotiated": self.group_files_negotiated,
+            "groupFilesReady": self.group_files_ready, "groupFilesReads": sorted(GROUP_FILE_READ_ACTIONS),
+            "groupFilesReadReceipts": self.group_file_reads, "commandFolderUploadReceipts": self.folder_upload_receipts,
+            "groupFolderCreateProtocol": GROUP_FOLDER_CREATE_PROTOCOL, "groupFolderCreateNegotiated": self.group_folder_create_negotiated,
+            "groupFolderCreateReady": self.group_folder_create_ready, "groupFolderCreateReceipts": self.folder_create_receipts,
+            "commandManagementProtocol": GROUP_ACTION_PROTOCOL,
+            "commandManagementNegotiated": self.group_management_negotiated,
+            "commandManagementReady": self.group_management_ready,
+            "commandManagementActions": sorted(GROUP_ACTIONS),
+            "commandManagementReceipts": self.group_management_receipts,
             "sessionPlatformRegistered": self.verified and self.adapter in self.runtime.lifecycle.platform_manager.platform_insts,
             "commandSessionReceipts": self.session_receipts, "commandForwardReceipts": self.forward_receipts,
             "commandForwardHandles": self.forward_handles,
+            "singleForwardProtocol": SINGLE_FORWARD_PROTOCOL, "singleForwardNegotiated": self.single_forward_negotiated,
+            "singleForwardReady": self.single_forward_ready, "singleForwardActionAcks": self.single_forward_acks,
+            "singleForwardMessageReceipts": self.single_forward_receipts,
             "commandReplyComponents": ["text", "at", "reply", "face", "image", "record", "video", "file", "node"],
         }
 
@@ -233,6 +331,7 @@ class NativeOneBotBinding:
         for sink in self.command_replies.values():
             sink.close()
         self.command_replies.clear()
+        self.command_public_sources.clear()
         verifier, self.verifier = self.verifier, None
         adapter, self.adapter = self.adapter, None
         pending, self.pending = self.pending, {}
@@ -332,7 +431,8 @@ class NativeOneBotBinding:
         socket = self.socket
         regular = action in READ_ACTIONS and scope is None and params is None
         scoped = (action in SCOPED_READ_ACTIONS.union({OBSERVED_MEDIA_ACTION}) and self.verified and isinstance(scope, str)
-                  and LEASE.fullmatch(scope) and isinstance(params, dict))
+                  and LEASE.fullmatch(scope) and isinstance(params, dict)
+                  and (action not in GROUP_FILE_READ_ACTIONS or self.group_files_ready))
         if not self.current(socket, lease) or not (regular or scoped) or len(self.pending) >= 32:
             raise ApiNotAvailable("NapAtri's verified QQ connection is not available")
         request_id = secrets.token_hex(16)
@@ -357,6 +457,8 @@ class NativeOneBotBinding:
             self.scoped_read_ok += 1
         if action in ASSET_READ_ACTIONS:
             self.asset_read_ok += 1
+        if action in GROUP_FILE_READ_ACTIONS:
+            self.group_file_reads += 1
         return result.get("data")
 
     def open_command_reply(self, event, envelope, *, component_root, plugin):
@@ -366,8 +468,21 @@ class NativeOneBotBinding:
 
         async def send(sequence, action, params):
             socket = self.socket
-            if not self.current(socket, lease) or not self.verified or action not in SEND_ACTIONS or len(self.command_pending) >= 16:
-                raise ApiNotAvailable("The original QQ command connection is unavailable")
+            is_upload = action in FILE_UPLOAD_ACTIONS
+            is_creating = action == GROUP_FOLDER_CREATE_ACTION
+            is_forwarding = action in SINGLE_FORWARD_ACTIONS
+            is_managing = action in GROUP_ACTIONS
+            if is_forwarding and not single_forward_current():
+                raise UnsupportedCommandReply("The original single-forward permission has expired")
+            if is_creating and not folder_create_current():
+                raise UnsupportedCommandReply("This native group command cannot create a folder now")
+            if is_managing and not management_current():
+                raise ManagementDenied("The original SDK group action is no longer authorized")
+            if is_upload and (not self.file_upload_ready or not read_limits()["commandSend"]
+                    or ("folder" in params or "folder_id" in params) and not self.group_files_ready):
+                raise UnsupportedCommandReply("File upload permission is no longer current")
+            if not self.current(socket, lease) or not self.verified or not (is_forwarding or is_creating or is_managing or is_upload or action in SEND_ACTIONS) or len(self.command_pending) >= 16:
+                raise ApiNotAvailable("The original OneBot command connection is unavailable")
             nonce = secrets.token_hex(16)
             waiter = asyncio.get_running_loop().create_future()
             self.command_pending[nonce] = waiter
@@ -382,10 +497,46 @@ class NativeOneBotBinding:
             if not self.current(socket, lease) or not isinstance(result, dict):
                 raise ApiNotAvailable("OneBot command delivery is unconfirmed")
             if result.get("state") == "denied":
+                if is_managing:
+                    raise ManagementDenied("The original group or member roles did not authorize this action")
                 raise UnsupportedCommandReply("The command reply is outside the current lane or uses an unbridged component")
             if result.get("state") == "rejected":
-                raise ActionFailed({"retcode": -1, "message": "OneBot explicitly rejected the command reply"})
+                code = result.get("retcode")
+                raise ActionFailed({"retcode": code if (is_forwarding or is_managing or is_creating) and type(code) is int and code != 0 else -1,
+                                    "message": "OneBot explicitly rejected the command action"})
             data = result.get("data")
+            if is_forwarding:
+                if not single_forward_current():
+                    raise ApiNotAvailable("The original single forward is unconfirmed")
+                if result.get("state") == "acknowledged" and data is None:
+                    self.single_forward_acks += 1
+                    return {"acknowledged":True}
+                mid = wire_id(data.get("message_id"),MESSAGE_ID) if isinstance(data,dict) else ""
+                if result.get("state") != "confirmed" or not mid or mid in (str(params["message_id"]),expected[-1]):
+                    raise ApiNotAvailable("The original single forward has no confirmed result")
+                self.single_forward_acks += 1
+                self.single_forward_receipts += 1
+                self.confirmed_sends += 1
+                return {"message_id":data["message_id"]}
+            if is_creating:
+                proof = folder_creation_proof(data,params["parent_id"]) if result.get("state") == "confirmed" and folder_create_current() else None
+                if not proof:
+                    raise ApiNotAvailable("The original OneBot did not confirm a folder ID")
+                self.folder_create_receipts += 1
+                return proof
+            if is_managing:
+                if result.get("state") != "confirmed" or not action_receipt(action, data):
+                    raise ApiNotAvailable("OneBot did not confirm this group action")
+                self.group_management_receipts += 1
+                return data
+            if is_upload:
+                proof = file_upload_proof(data) if result.get("state") == "confirmed" else None
+                if not proof:
+                    raise ApiNotAvailable("OneBot file upload is unavailable or unconfirmed")
+                self.command_file_receipts += 1
+                if "folder" in params or "folder_id" in params:
+                    self.folder_upload_receipts += 1
+                return proof
             if result.get("state") != "confirmed" or not isinstance(data, dict) or not wire_id(data.get("message_id"), MESSAGE_ID):
                 raise ApiNotAvailable("OneBot command delivery is unavailable or unconfirmed")
             self.confirmed_sends += 1
@@ -402,7 +553,67 @@ class NativeOneBotBinding:
             return proof
 
         scope = CommandAttachmentScope(component_root, plugin.name, plugin.root_dir_name)
-        sink = CommandReplySink(event, send, scope)
+        instance = plugin.star_cls
+        raw = envelope.get("packet") or {}
+        expected = tuple(str(raw.get(key) or "") for key in ("self_id", "user_id", "group_id", "message_id"))
+        origin = str(event.unified_msg_origin)
+
+        def original_command_writer():
+            if (not read_limits()["commandSend"]
+                    or COMMAND_MODEL_READONLY.get() or not self.platform_is_ready(self.socket,lease)
+                    or self.command_replies.get(event) is not sink or not sink.active or sink.failed
+                    or event is not current_message_event.get() or not event._execution_active
+                    or instance is None or plugin.star_cls is not instance or current_plugin_id.get() != plugin.plugin_id
+                    or str(event.unified_msg_origin) != origin):
+                return False
+            config = self.runtime.lifecycle.astrbot_config_mgr.get_conf(origin)
+            return (enabled_on_session(plugin,config,event.get_platform_name())
+                    and tuple(str(value or "") for value in (event.get_self_id(),event.get_sender_id(),event.get_group_id(),
+                                                             event.message_obj.message_id)) == expected)
+
+        def folder_create_current():
+            return bool(self.group_folder_create_ready and expected[2] and original_command_writer())
+
+        def single_forward_current():
+            evidence = envelope.get("readScope")
+            return (self.single_forward_ready and isinstance(evidence,str) and LEASE.fullmatch(evidence) is not None
+                    and self.event_read_scopes.get(event) == (lease,evidence) and original_command_writer())
+
+        def management_current():
+            if (not self.group_management_ready or not self.platform_is_ready(self.socket, lease)
+                    or self.command_replies.get(event) is not sink or not sink.active or sink.failed
+                    or event is not current_message_event.get() or not event._execution_active
+                    or plugin.star_cls is not instance or str(event.unified_msg_origin) != origin
+                    or (COMMAND_MODEL_READONLY.get() and not live_tool_actor(event))
+                    or (not COMMAND_MODEL_READONLY.get() and current_plugin_id.get() != plugin.plugin_id)):
+                return False
+            config = self.runtime.lifecycle.astrbot_config_mgr.get_conf(origin)
+            return (enabled_on_session(plugin, config, event.get_platform_name())
+                    and tuple(str(value or "") for value in (event.get_self_id(), event.get_sender_id(), event.get_group_id(),
+                                                              event.message_obj.message_id)) == expected)
+
+        consumed = False
+
+        def public_current():
+            return (self.command_replies.get(event) is sink and sink.active and not sink.failed
+                    and self.platform_is_ready(self.socket, lease) and instance is not None
+                    and plugin.activated and plugin.star_cls is instance and current_plugin_id.get() == plugin.plugin_id
+                    and read_limits()["commandSend"])
+
+        async def fetch_public(reference, limit):
+            nonlocal consumed
+            if consumed or not public_current():
+                raise UnsupportedCommandReply("A public text attachment needs its original live writer")
+            consumed = True
+            data = await self.runtime.public_resources.read_text_file(reference, limit)
+            if not public_current():
+                raise UnsupportedCommandReply("The original attachment permission has expired")
+            return data
+
+        sink = CommandReplySink(event, send, scope, public_fetch=fetch_public,
+                                public_sources=self.command_public_sources.pop(event, ()), management_authority=management_current,
+                                folder_upload=lambda: self.group_files_ready, folder_create=folder_create_current,
+                                single_forward=single_forward_current)
         self.command_replies[event] = sink
         return sink
 
@@ -418,6 +629,11 @@ class NativeOneBotBinding:
         event = await self.plain_event(envelope, kind, command_text=text)
         if event is not None:
             self.command_events += 1
+            # This string has matched the original packet in plain_event and
+            # has not yet passed any plugin-defined command filters.
+            links = source_links(text)
+            if links:
+                self.command_public_sources[event] = links
         return event
 
     async def plain_event(self, envelope, kind, *, command_text=None, observing=False):
@@ -462,11 +678,14 @@ class NativeOneBotBinding:
         raw = Event.from_payload(packet)
         if raw is None:
             return None
-        # Reuse original adapter for its already established plain event.
-        # The rich projection skips upstream eager get_msg/file fallback.
-        message = structured_message(packet, raw, account, peer, kind) if rich else await adapter.convert_message(raw)
+        # A real @ comes from the verified packet, not a nickname lookup.
+        # The SDK converter can drop an At if its eager lookup fails before
+        # this event's scoped reads are bound. Reuse our native projection.
+        message = structured_message(packet, raw, account, peer, kind) if rich or mentions else await adapter.convert_message(raw)
         if message is None or not self.current(socket, lease):
             return None
+        if mentions:
+            self.projected_mentions += 1
         if type(packet.get("time")) is int and packet["time"] > 0:
             message.timestamp = packet["time"]
         event = adapter.create_event(message)

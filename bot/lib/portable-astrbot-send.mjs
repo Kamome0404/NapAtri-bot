@@ -3,6 +3,13 @@
 import { oneBotSucceeded } from '../atri-pilot/portable-memory-core/onebot-receipt.mjs'
 
 export const COMMAND_REPLY_PROTOCOL = 'napatri-command-reply-v1'
+export const SINGLE_FORWARD_PROTOCOL = 'napatri-onebot-single-forward-v1'
+export const commandSingleForwardAction = action => action==='forward_group_single_msg'||action==='forward_friend_single_msg'
+export const COMMAND_FILE_PROTOCOL = 'napatri-command-file-upload-v1'
+export const GROUP_FILES_PROTOCOL = 'napatri-onebot-group-files-v1'
+export const GROUP_FOLDER_CREATE_PROTOCOL = 'napatri-onebot-group-mkdir-v1'
+export const commandFolderCreationAction = action => action==='create_group_file_folder'
+export const commandFileAction = action => action==='upload_group_file'||action==='upload_private_file'
 const FORWARD_ACTIONS = new Set(['send_forward_msg','send_group_forward_msg','send_private_forward_msg'])
 export const COMMAND_SEND_ACTIONS = new Set(['send_msg','send_group_msg','send_private_msg',...FORWARD_ACTIONS])
 export const COMMAND_SEND_LIMIT = 8
@@ -169,6 +176,118 @@ export function planNativeCommandSend(action, params, source, {canAtAll=false, c
   const message=isForward?forwardNodes(input,authority,budget,allowAtAll):normalSegments(input,authority,budget,allowAtAll)
   const metadata=isForward?forwardMetadata(params,budget):{}
   return message&&metadata?{message_type:type,...(inGroup?{group_id:dest}:{user_id:dest}),message,...metadata}:null
+}
+
+// Group folder identifiers are opaque OneBot data, never local file paths.
+// An absent or explicit root selector keeps the existing default upload.
+export function groupFolderFields(params){
+  const keys=['folder','folder_id'].filter(key=>Object.hasOwn(params,key)&&params[key]!=null)
+  let value
+  for(const key of keys){
+    const raw=params[key]
+    if(typeof raw!=='string'||raw.length>512||raw.startsWith('//')||
+      raw!==''&&!/^[A-Za-z0-9_./+=@-]+$/u.test(raw)||raw.split('/').some(piece=>piece==='.'||piece==='..'))return null
+    const clean=raw==='/'?'':raw
+    if(value!==undefined&&clean!==value)return null
+    value=clean
+  }
+  return value?{[keys[0]]:value}:{}
+}
+
+// Folder creation is a scoped gateway mutation, not a send or an upload.
+export function planGroupFolderCreation(params,source){
+  const group=id(source?.group_id),actor=id(source?.user_id),account=id(source?.self_id)
+  if(!object(params)||source?.message_type!=='group'||!group||!actor||!account||actor===account||!id(source.message_id,MID)||
+     id(params.group_id)!==group||Object.keys(params).some(key=>!['group_id','parent_id','name'].includes(key)))return null
+  const {name}=params,parent=groupFolderFields({folder_id:params.parent_id})
+  if(!parent||typeof name!=='string'||!name.trim()||name==='.'||name==='..'||Buffer.byteLength(name,'utf8')>120||
+     /[\/\\\u0000-\u001f\u007f]/u.test(name))return null
+  return Object.freeze({message_type:'group',group_id:group,name,parent_id:parent.folder_id??'/'})
+}
+
+export function nativeGroupFolderProof(data,parent){
+  if(!object(data))return null
+  const {folder_id: value}=data, id=groupFolderFields({folder_id:value})?.folder_id
+  return id&&id!==parent?{folder_id:id}:null
+}
+
+export function groupFolderCreationReceipt(frame,plan){
+  if(!object(frame)||!plan)return {state:'unconfirmed'}
+  if(frame.status==='failed'&&Number.isSafeInteger(frame.retcode)&&frame.retcode!==0)return {state:'rejected',retcode:frame.retcode}
+  if(frame.status!=='ok'||frame.retcode!==0||frame.data!=null&&!object(frame.data))return {state:'unconfirmed'}
+  const offered=[]
+  for(const result of [frame,frame.data??{}]){
+    if(result.group_id!=null&&id(result.group_id)!==plan.group_id)return {state:'unconfirmed'}
+    for(const key of ['parent_id','parentId'])if(result[key]!=null){
+      const parent=groupFolderFields({folder_id:result[key]})
+      if(!parent||(parent.folder_id??'/')!==plan.parent_id)return {state:'unconfirmed'}
+    }
+    if(['name','folder_name','folderName'].some(key=>result[key]!=null&&result[key]!==plan.name))return {state:'unconfirmed'}
+    for(const key of ['folder_id','folderId'])if(result[key]!=null)offered.push(result[key])
+  }
+  if(!offered.length||offered.some(value=>value!==offered[0]))return {state:'unconfirmed'}
+  const data=nativeGroupFolderProof({folder_id:offered[0]},plan.parent_id)
+  return data?{state:'confirmed',data}:{state:'unconfirmed'}
+}
+
+// Native uploads are a distinct optional OneBot capability, not an alias for
+// send_msg. Only prepared bytes and the original session ever reach it.
+export function planNativeFileUpload(action,params,source,{fileFolders=false}={}){
+  if(!commandFileAction(action)||!object(params)||!source)return null
+  const type=action==='upload_group_file'?'group':'private'
+  const key=type==='group'?'group_id':'user_id'
+  const folders=type==='group'?['folder','folder_id']:[]
+  const selection=type==='group'?groupFolderFields(params):{}
+  const peer=id(source[key]), speaker=id(source.user_id), account=id(source.self_id)
+  const file=preparedBlob('file',params.file,MEDIA_BUDGET)
+  if(source.message_type!==type||!peer||!speaker||!account||speaker===account||!id(source.message_id,MID)||
+     id(params[key])!==peer||!file||!filename(params.name)||
+     Object.keys(params).some(k=>![key,'file','name','upload_file',...folders].includes(k))||
+     (Object.hasOwn(params,'upload_file')&&params.upload_file!==true)||
+     !selection||(!fileFolders&&Object.keys(selection).length!==0))return null
+  return {message_type:type,[key]:peer,file:file.file,name:params.name,upload_file:true,...selection}
+}
+
+export function nativeFileUploadProof(data){
+  const value=data?.file_id
+  return typeof value==='string'&&value!=='.'&&value!=='..'&&/^[A-Za-z0-9_./+=:@-]{1,512}$/u.test(value)?{file_id:value}:null
+}
+
+export function confirmedNativeFileUpload(frame, plan){
+  if(!oneBotSucceeded(frame))return null
+  const proof=nativeFileUploadProof(frame.data)
+  if(!proof||(frame.file_id!=null&&frame.file_id!==proof.file_id))return null
+  if(plan?.message_type==='group'){
+    const folder=plan.folder??plan.folder_id??''
+    for(const reply of [frame,frame.data]){
+      if(reply.group_id!=null&&id(reply.group_id)!==plan.group_id)return null
+      if(reply.folder!=null||reply.folder_id!=null){
+        const fields=groupFolderFields(reply)
+        if(!fields||(fields.folder??fields.folder_id??'')!==folder)return null
+      }
+    }
+  }
+  return proof
+}
+
+// The extension can legitimately return no message payload. Preserve that
+// acknowledgement without turning it into a new message or terminal receipt.
+export function singleForwardReceipt(frame,plan){
+  const unavailable={state:'unconfirmed'}
+  if(!object(frame)||!commandSingleForwardAction(plan?.action))return unavailable
+  if(frame.status==='failed'&&Number.isSafeInteger(frame.retcode)&&frame.retcode!==0&&
+     frame.message_id==null&&frame.data?.message_id==null)return {state:'rejected',retcode:frame.retcode}
+  if(frame.status!=='ok'||frame.retcode!==0||frame.data!=null&&!object(frame.data))return unavailable
+  const data=frame.data
+  for(const row of [frame,data??{}]){
+    if(row.group_id!=null&&id(row.group_id)!==plan.group||row.user_id!=null&&plan.peer&&id(row.user_id)!==plan.peer)return unavailable
+  }
+  const proof=nativeSendProof(data)
+  const key=id(proof?.message_id,MID)
+  if(key&&key!==plan.command&&key!==plan.forwarded&&(frame.message_id==null||id(frame.message_id,MID)===key))
+    return {state:'confirmed',data:{message_id:proof.message_id}}
+  if(!Object.hasOwn(frame,'message_id')&&(data==null||Object.keys(data).length===0))return {state:'acknowledged'}
+  return unavailable
 }
 
 const replyPlans = new WeakSet()

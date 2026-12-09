@@ -14,7 +14,7 @@ import re
 import secrets
 import time
 from collections import Counter, OrderedDict
-from contextlib import aclosing, contextmanager
+from contextlib import aclosing, contextmanager, nullcontext
 from copy import deepcopy
 from dataclasses import dataclass
 
@@ -36,12 +36,16 @@ from astrbot.core.utils.astrbot_path import get_astrbot_root
 from astrbot.core.utils.plugin_scope import plugin_scope
 
 from command_attachment import CommandAttachmentScope
-from native_command_reply import MAX_WIRE_BYTES, ReplyMaterial, UnsupportedCommandReply
+from native_command_reply import COMMAND_MODEL_READONLY, MAX_WIRE_BYTES, ReplyMaterial, UnsupportedCommandReply
 
+from native_conversation_view import validate_history
 from native_hook_registry import current_hook, registered_hooks
+from native_media_continuation import MediaContinuations
+from native_plain_tools import PlainToolRounds, select_tools
+from astrbot.core.agent.tool import ToolSet
 from native_model_response import model_response, response_text
 from native_selected_persona import resolve_voice
-from native_terminal_context import request_text_rows, terminal_text_rows
+from native_terminal_context import TerminalToolStep, request_text_rows, terminal_text_rows
 
 PROTOCOL = "napatri-plain-request-v1"
 SELECTION = "astrbot-sdk-registry-v1"
@@ -58,6 +62,10 @@ BEGIN = EventType.OnAgentBeginEvent
 REQUEST_TEXT_ROLES = ("user", "assistant", "system")
 RESPONSE = EventType.OnLLMResponseEvent
 ENTRY = EventType.AdapterMessageEvent
+WAIT = EventType.OnWaitingLLMRequestEvent
+RICH_WAIT_PROTOCOL = "napatri-admitted-media-wait-stage-v1"
+MIXED_MEDIA_WAIT_PROTOCOL = "napatri-media-wait-text-v1"
+RICH_WAIT_MEDIA = frozenset(("image", "record", "video", "file", "forward", "face"))
 PHASES = (RESPONSE, DECORATE, DONE, SENT)
 
 
@@ -83,6 +91,9 @@ class PendingDelivery:
     structured_chain: list | None = None
     structured_bytes: int = 0
     direct_result: bool = False
+    tool_attempted: bool = False
+    tool_active: bool = False
+    tool_step: TerminalToolStep | None = None
 
 
 def valid_text(value, max_bytes):
@@ -277,13 +288,18 @@ class NativePlainRequestHooks:
         self.delivered_by = Counter()
         self.done_by = Counter()
         self.called_by = Counter()
+        self.pre_model_stops = Counter()
         self.projection_limits = Counter()
         self.persona_states = Counter()
         self.model_response_callbacks = self.model_response_changed = self.model_response_stopped = 0
         self.structured_requests = self.structured_reused = self.structured_results = 0
+        self.rich_wait_callbacks = self.rich_wait_timeouts = self.rich_wait_stops = 0
+        self.mixed_media_text = 0
+        self.media_continuations = MediaContinuations()
+        self.tool_rounds = PlainToolRounds(self)
         self.structured_result_bytes = 0
         self.owned_proposals = self.request_edits = self.agent_begins = 0
-        self.direct_results = self.direct_deliveries = 0
+        self.direct_results = self.direct_deliveries = self.send_only_deliveries = self.tool_done_deliveries = 0
 
     def persona_manager(self):
         return getattr(self.runtime.lifecycle.star_context, "persona_manager", None)
@@ -302,6 +318,7 @@ class NativePlainRequestHooks:
                 "handlers": sorted({p.name for _, p in self.handlers()}),
                 "modelResponseProtocol": "napatri-model-response-v1",
                 "modelInputProtocol": "napatri-sdk-provider-input-v1", "requestEdits": self.request_edits,
+                "registeredReplyTools": {**self.tool_rounds.status(), "confirmedAgentDone":self.tool_done_deliveries},
                 "ownedProposals": self.owned_proposals, "agentBeginCallbacks": self.agent_begins,
                 "agentBeginHandlers": sorted({p.name for _,p in self.handlers(phase=BEGIN)}),
                 "structuredReplyProtocol": "napatri-native-rich-reply-v1",
@@ -309,6 +326,11 @@ class NativePlainRequestHooks:
                 "entryResultProtocol": "napatri-sdk-entry-result-v1", "entryResults": self.direct_results,
                 "entryResultDeliveries": self.direct_deliveries,
                 "structuredRequests": self.structured_requests, "structuredObservationsReused": self.structured_reused,
+                "richWaitProtocol": RICH_WAIT_PROTOCOL, "richWaitTypes": sorted(RICH_WAIT_MEDIA),
+                "mixedMediaFollowProtocol": MIXED_MEDIA_WAIT_PROTOCOL, "mixedMediaTextFollows": self.mixed_media_text,
+                "richWaitHandlers": sorted({p.name for _, p in self.handlers(phase=WAIT)}),
+                "richWaitCallbacks": self.rich_wait_callbacks, "richWaitTimeouts": self.rich_wait_timeouts, "richWaitStops": self.rich_wait_stops,
+                **self.media_continuations.status(),
                 "modelResponseHandlers": sorted({p.name for _, p in self.handlers(phase=RESPONSE)}),
                 "modelResponseCallbacks": self.model_response_callbacks, "modelResponseChanged": self.model_response_changed,
                 "modelResponseStopped": self.model_response_stopped,
@@ -321,10 +343,12 @@ class NativePlainRequestHooks:
                 "decorationChanged": self.decorated, "decorationStopped": self.decorating_stops,
                 "decorationUnsupported": self.decorating_unsupported, "deliveredByPlugin": dict(self.delivered_by),
                 "completedByPlugin": dict(self.done_by), "callbacksByPhase": dict(self.called_by),
+                "preModelStops": dict(self.pre_model_stops),
                 "projectionLimits": dict(self.projection_limits),
                 "personaResolution": "astrbot-effective-session-v1",
                 "personaAvailable": callable(getattr(self.persona_manager(), "resolve_selected_persona", None)),
                 "personaProjections": dict(self.persona_states),
+                "independentSentProtocol": "napatri-receipt-only-v1", "sendOnlyDeliveries": self.send_only_deliveries,
                 "confirmedDeliveries": self.deliveries, "deliveryErrors": self.delivery_errors}
 
     @contextmanager
@@ -373,6 +397,8 @@ class NativePlainRequestHooks:
         return item
 
     def discard_socket(self, socket):
+        self.media_continuations.discard_socket(socket)
+        self.tool_rounds.discard_socket(socket)
         for token, row in tuple(self.pending.items()):
             if row.socket is socket:
                 self.discard(token)
@@ -385,7 +411,7 @@ class NativePlainRequestHooks:
                                   asyncio.get_running_loop().call_later(35, self.discard, key), wait_ticket=wait_ticket, original_prompt=original_prompt)
         self.pending[key] = pending
         return {"deliveryTicket": key, "delivery": bool(phases.get(DONE) or phases.get(SENT)),
-                "decorate": bool(phases.get(DECORATE)), "observe": bool(phases.get(RESPONSE))}
+                "sendOnly": bool(phases.get(SENT)), "decorate": bool(phases.get(DECORATE)), "observe": bool(phases.get(RESPONSE))}
 
     def direct_ticket(self, event, identity, request, socket, lease, phases, offer):
         batches, chain, cost = offer
@@ -433,9 +459,137 @@ class NativePlainRequestHooks:
         self.called_by[f"{handler.event_type.name}:{plugin.name}"] += 1
         return True
 
+    async def admitted_media_wait(self, event, slots, config, request, deadline, current, *, socket, followups, mixed_window=None):
+        """Run the SDK wait phase for this admitted media reply, not a second dispatcher.
+
+        Only a currently awaited SDK SessionWaiter can see one additionally
+        admitted event. An incomplete wait must leave the original reply intact.
+        """
+        if self.media_continuations.is_active(event, socket):
+            return "ok" if current() else "expired"
+        loop = asyncio.get_running_loop()
+        until = min(deadline, loop.time() + 0.65)
+        identity = event_identity(event)
+        for slot in slots:
+            if not current():
+                return "expired"
+            if loop.time() >= until:
+                break
+            handler, plugin, _ = slot
+            state = checkpoint(event)
+            guard = COMMAND_MODEL_READONLY.set(True)
+            try:
+                event.message_obj = deepcopy(event.message_obj)
+                event.set_extra("provider_request", request_copy(request))
+                event.send = unavailable_send
+                with plugin_scope(plugin.plugin_id):
+                    if not all(rule.filter(event, config) for rule in handler.event_filters):
+                        continue
+                window = self.media_continuations.open(event, socket=socket, owner=plugin.plugin_id, deadline=until,
+                    current=lambda: current() and event_identity(event) == identity and self.is_current(*slot),
+                    mixed_window=mixed_window) if followups else nullcontext()
+                with window:
+                    called = await self.invoke(slot, event, until)
+                if not current() or event_identity(event) != identity:
+                    return "expired"
+                if called:
+                    self.rich_wait_callbacks += 1
+                    if event.is_stopped() and not getattr(event.get_result(), "chain", None):
+                        self.rich_wait_stops += 1
+                        return "stopped"
+            except TimeoutError:
+                self.rich_wait_timeouts += 1
+                break
+            except Exception as error:
+                self.projection_limits["rich_wait_callback"] += 1
+                print("Native media wait callback:", type(error).__name__, flush=True)
+            finally:
+                restore(event, state)
+                COMMAND_MODEL_READONLY.reset(guard)
+        return "ok" if current() and event_identity(event) == identity else "expired"
+
+    async def media_wait_text(self, req):
+        body = await req.json()
+        if not isinstance(body,dict) or set(body) != {"native","anchor","window"}:
+            return web.json_response({"ok":False},status=400)
+        native, anchor, window = (body[key] for key in ("native","anchor","window"))
+        if (not isinstance(native,dict) or native.get("structured") is True or not isinstance(anchor,str)
+                or not RECEIPT_ID.fullmatch(anchor) or not isinstance(window,str) or not NONCE.fullmatch(window)):
+            return web.json_response({"ok":False},status=400)
+        packet, lease = native.get("packet"), native.get("lease")
+        kind = packet.get("message_type") if isinstance(packet,dict) else None
+        scope, source = native.get("mixedTextScope"), native.get("readScope")
+        if (kind not in ("private","group") or not isinstance(scope,str) or not NONCE.fullmatch(scope)
+                or not isinstance(source,str) or not NONCE.fullmatch(source)):
+            return web.json_response({"ok":False},status=400)
+        onebot = self.runtime.onebot
+        socket = onebot.socket
+        unavailable = lambda: web.json_response({"ok":False,"state":"not_available"},status=409)
+        if not onebot.platform_is_ready(socket,lease):
+            return unavailable()
+        event = await onebot.plain_event(native,kind)
+        if event is None:
+            return unavailable()
+        text = event.get_message_str()
+        if not valid_text(text,MAX_PROMPT) or not text.strip() or text.lstrip().startswith(("/","#")):
+            return unavailable()
+        identity = event_identity(event)
+
+        def current():
+            return (self.current_event_identity(event,identity,socket,lease)
+                    and onebot.event_read_scopes.get(event) == (lease,source))
+
+        async def recheck():
+            witness = [source,kind,str(identity[2]),str(identity[3]),str(identity[4] or ""),str(identity[1]),anchor,window]
+            return bool(current() and await self.runtime.ingress.retention_current(socket,lease,scope,mixed_wait_text=witness) and current())
+
+        delivered = await self.media_continuations.deliver(event,socket=socket,deadline=asyncio.get_running_loop().time()+0.65,
+            current=current,mixed=(anchor,window),authorize=recheck)
+        if delivered != "delivered":
+            return unavailable()
+        self.mixed_media_text += 1
+        return web.json_response({"ok":True,"state":"followed"})
+
     @staticmethod
     def current_event(item, onebot):
         return onebot.platform_is_ready(item.socket, item.lease) and event_identity(item.event) == item.identity
+
+    def conversation_scope(self, event, envelope, offered, socket, lease, identity, deadline):
+        view = getattr(self.runtime, "conversation_view", None)
+        scope = envelope.get("readScope")
+        if view is None or not isinstance(offered, dict) or not {"scope", "history"} <= set(offered) <= {"scope", "history", "bindGroup"}:
+            return nullcontext()
+        bind_group = offered.get("bindGroup", False)
+        if (type(bind_group) is not bool or (identity[4] and not bind_group)
+                or not isinstance(offered["scope"], str) or not NONCE.fullmatch(offered["scope"])
+                or not isinstance(scope, str) or not NONCE.fullmatch(scope) or envelope.get("structured") is True
+                or bool(event.is_private_chat()) == bool(identity[4])):
+            return nullcontext()
+        projected = validate_history(offered["history"])
+        if projected is None:
+            return nullcontext()
+        history, digest = projected
+        onebot = self.runtime.onebot
+        evidence = (lease, scope)
+        group_field = [str(identity[4] or "")] if bind_group else []
+        witness = [scope, str(identity[2]), str(identity[3]), *group_field, str(identity[1]), digest]
+
+        def current():
+            return (asyncio.get_running_loop().time() < deadline and self.current_event_identity(event, identity, socket, lease)
+                    and onebot.event_read_scopes.get(event) == evidence)
+
+        async def authorize():
+            if not current():
+                return False
+            return bool(await self.runtime.ingress.retention_current(socket, lease, offered["scope"], conversation_view=witness)
+                        and current())
+
+        if not current():
+            return nullcontext()
+        return view.open(event, history, authorize)
+
+    def current_event_identity(self, event, identity, socket, lease):
+        return self.runtime.onebot.platform_is_ready(socket, lease) and event_identity(event) == identity
 
     async def prepare(self, req):
         payload = await req.json()
@@ -484,6 +638,21 @@ class NativePlainRequestHooks:
                 literal_source = "".join(row["data"]["text"] for row in segments if row["type"] == "text")
                 direct_allowed = literal_source.strip() == prompt.strip()
         identity = event_identity(event)
+        tool_scope, evidence = payload.get("replyTools"), envelope.get("readScope")
+        choose_tools = (not rich and isinstance(tool_scope,str) and NONCE.fullmatch(tool_scope)
+                        and isinstance(evidence,str) and NONCE.fullmatch(evidence))
+        tool_selections, tool_owner = (), None
+        live_config = lambda: self.runtime.lifecycle.astrbot_config_mgr.get_conf(identity[0])
+
+        async def authorize_tools():
+            if not choose_tools or tool_owner is None:
+                return False
+            def live():
+                return (self.current_event_identity(event,identity,socket,lease)
+                        and onebot.event_read_scopes.get(event) == (lease,evidence) and self.is_current(*tool_owner))
+            witness = [evidence,payload.get("kind"),str(identity[2]),str(identity[3]),str(identity[4] or ""),str(identity[1])]
+            return bool(live() and await self.runtime.ingress.retention_current(socket,lease,tool_scope,reply_tools=witness) and live())
+
         # Calling this private endpoint is not a command ticket. This marker
         # also survives child tasks that inherit the event after a hook returns.
         event.set_extra("_napatri_non_dispatch_event", True)
@@ -492,7 +661,19 @@ class NativePlainRequestHooks:
         event.set_extra("provider_request", accepted)
         loop = asyncio.get_running_loop()
         deadline = loop.time() + 2.2
-        with event_context(event), self.message_scope(event) as config:
+        with (event_context(event), self.message_scope(event) as config,
+              self.conversation_scope(event, envelope, payload.get("conversationView"), socket, lease, identity, deadline)):
+            media_kinds = fresh_event.get_extra("napatri_inbound_components") if rich else ()
+            media_source = isinstance(media_kinds, (tuple, list)) and bool(RICH_WAIT_MEDIA.intersection(media_kinds))
+            followups = media_source and payload.get("transient") is not True
+            mixed_window = envelope.get("mixedWindow") if followups else None
+            if not isinstance(mixed_window,str) or not NONCE.fullmatch(mixed_window):
+                mixed_window = None
+            ready = lambda: onebot.platform_is_ready(socket, lease) and event_identity(event) == identity
+            offered_media = await self.media_continuations.offer(event, socket=socket, deadline=deadline, current=ready) if followups else False
+            if not ready():
+                return reply("expired")
+            media_wait = self.take_snapshot(self.handlers(config, WAIT)) if media_source and not offered_media else ()
             request_hooks = self.take_snapshot((h, p) for h, p in self.handlers(config, REQUEST)
                                                if not any(h is previously for previously in handled))
             begin_hooks = self.take_snapshot(self.handlers(config, BEGIN))
@@ -535,11 +716,21 @@ class NativePlainRequestHooks:
                     if additions(candidate,prompt,allow_edits=True) is not None:
                         accepted, owned = candidate, True
                         self.owned_proposals += 1
-            if not owned and not accepted.system_prompt and not entries and not request_hooks and not begin_hooks and not any(later.values()):
+            if not owned and not accepted.system_prompt and not entries and not media_wait and not request_hooks and not begin_hooks and not any(later.values()):
                 return reply("no_handlers")
             self.started += 1
-            event.plugins_name = list(dict.fromkeys(p.name for _, p, _ in entries + request_hooks + begin_hooks + tuple(row for part in later.values() for row in part)))
-            for slot in entries + request_hooks:
+            event.plugins_name = list(dict.fromkeys(p.name for _, p, _ in entries + media_wait + request_hooks + begin_hooks + tuple(row for part in later.values() for row in part)))
+            phases = entries + ((None,) if media_wait else ()) + request_hooks
+            for slot in phases:
+                if slot is None:
+                    state = await self.admitted_media_wait(event, media_wait, config, accepted, deadline, ready,
+                                                          socket=socket, followups=followups,mixed_window=mixed_window)
+                    if state == "stopped":
+                        self.completed += 1
+                        return reply("stopped")
+                    if state != "ok":
+                        return reply("expired")
+                    continue
                 handler, plugin, _ = slot
                 if loop.time() >= deadline:
                     self.projection_limits["request_deadline"] += 1
@@ -613,7 +804,19 @@ class NativePlainRequestHooks:
                         continue
                 if event.is_stopped():
                     self.completed += 1
-                    return reply("stopped")
+                    phase = "entry" if entry else "request"
+                    self.pre_model_stops[phase + ":" + plugin.name + ":" + handler.handler_name] += 1
+                    # Report only an empty pre-model stop, never a result or
+                    # an ingress/terminal moderation action, to this policy.
+                    empty = not getattr(event.get_result(), "chain", None)
+                    return reply("stopped", **({"stopPhase": phase} if empty and not rich else {}))
+                requested_tools = candidate.func_tool
+                registered = None
+                if choose_tools and not entry and called and isinstance(requested_tools, ToolSet):
+                    manager = getattr(getattr(self.runtime.lifecycle,"provider_manager",None),"llm_tools",None)
+                    registered = select_tools(requested_tools,manager,live_config,identity[-1])
+                    if registered or not requested_tools:
+                        candidate.func_tool = None
                 if (candidate.model != accepted.model or candidate.session_id != accepted.session_id
                         or additions(candidate, prompt, allow_edits=True) is None):
                     if candidate.prompt != prompt:
@@ -628,6 +831,8 @@ class NativePlainRequestHooks:
                     self.unsupported += 1
                     restore(event, state)
                     continue
+                if registered or registered == () and not requested_tools:
+                    tool_selections, tool_owner = registered, slot if registered else None
                 accepted = candidate
                 event.set_extra("provider_request", accepted)
                 event.clear_result()
@@ -678,6 +883,10 @@ class NativePlainRequestHooks:
         patch = additions(accepted, prompt, allow_edits=True)
         self.request_edits += int(accepted.prompt!=prompt)
         proof = self.delivery_ticket(event,identity,accepted,socket,lease,later,wait_token if wait_result else None,original_prompt=prompt)
+        if tool_selections:
+            picked = await self.tool_rounds.offer(event=event,identity=identity,socket=socket,lease=lease,
+                owner=tool_owner,choices=tool_selections,authority=authorize_tools,delivery_ticket=proof.get("deliveryTicket"))
+            proof.update(picked)
         if any(patch.values()):
             self.injected += 1
             return reply("additions", patch=patch, **proof)
@@ -848,13 +1057,26 @@ class NativePlainRequestHooks:
             return web.json_response({"ok": False, "state": "invalid_ticket"}, status=400)
         item = self.pending.get(ticket)
         onebot = self.runtime.onebot
-        if (item is None or item.response_active or item.response_stopped or item.decorating_active or item.decorating_stopped
+        if (item is None or item.tool_active or item.response_active or item.response_stopped or item.decorating_active or item.decorating_stopped
                 or lease != item.lease or anchor != item.identity[1] or not self.current_event(item, onebot)):
             return web.json_response({"ok": False, "state": "not_available"}, status=409)
+        send_only = payload.get("sendOnly", False)
+        if type(send_only) is not bool:
+            return web.json_response({"ok": False, "state": "invalid_delivery"}, status=400)
         expected = structured_specs(item.structured_batches) if item.structured_batches is not None else None
         parts = receive_parts(payload.get("receipts"), anchor, item.issued_at, int(time.time() * 1000), expected)
-        if (parts is None or item.direct_result and model_text is not None
-                or not item.direct_result and (not valid_text(model_text, MAX_MODEL_TEXT) or not model_text.strip())):
+        without_model = item.direct_result or send_only
+        tool_proof = payload.get("toolProof")
+        tool_step = item.tool_step if not without_model else None
+        if tool_proof is not None:
+            if (not isinstance(tool_proof,str) or not NONCE.fullmatch(tool_proof) or not item.tool_attempted
+                    or tool_step is None or not secrets.compare_digest(tool_step.proof,tool_proof)):
+                return web.json_response({"ok":False,"state":"tool_trace_unconfirmed"},status=400)
+        elif item.tool_attempted and not without_model:
+            return web.json_response({"ok":False,"state":"tool_trace_unconfirmed"},status=400)
+        if (parts is None or without_model and model_text is not None
+                or send_only and (item.direct_result or expected is not None or not item.phases.get(SENT))
+                or not without_model and (not valid_text(model_text, MAX_MODEL_TEXT) or not model_text.strip())):
             return web.json_response({"ok": False, "state": "invalid_delivery"}, status=400)
         self.discard(ticket)
         event = item.event
@@ -862,12 +1084,14 @@ class NativePlainRequestHooks:
             return web.json_response({"ok": False, "state": "duplicate_or_busy"}, status=409)
         try:
             with event_context(event), self.message_scope(event) as config:
-                done = tuple(self.active_phase(item, config, DONE))
+                done = () if without_model else tuple(self.active_phase(item, config, DONE))
                 sent = tuple(self.active_phase(item, config, SENT))
                 if not done and not sent:
                     return web.json_response({"ok": True, "state": "no_terminal_handlers"})
-                # For a result without generation there is only a send hook,
-                # never a fabricated assistant completion or Agent timeline.
+                # A receipt for an unused SDK request is not its model result.
+                # Expose the exact rendered result without that request snapshot.
+                if send_only:
+                    event.set_extra("provider_request", None)
                 response = context = None
                 if done:
                     response = LLMResponse(role="assistant", completion_text=model_text)
@@ -875,10 +1099,11 @@ class NativePlainRequestHooks:
                         context=AstrAgentContext(self.runtime.lifecycle.star_context, event,
                                                  extra={"runner": "napatri-text", "phase": "confirmed-delivery"},
                                                  send_to_user=False),
-                        messages=[Message(**row) for row in terminal_text_rows(item.request, model_text)],
+                        messages=[Message(**row) for row in terminal_text_rows(item.request, model_text, tool_step)],
                         run_end_reason="completed",
                     )
                 notified = 0
+                tool_done = False
                 loop = asyncio.get_running_loop()
                 deadline = loop.time() + 3
                 for slot in done + sent:
@@ -904,14 +1129,18 @@ class NativePlainRequestHooks:
                         continue
                     if called:
                         (self.done_by if is_completion else self.delivered_by)[plugin.name] += 1
+                        tool_done |= is_completion and tool_step is not None
                         notified += 1
                     if not is_completion and event.is_stopped():
                         break
             if not notified:
                 return web.json_response({"ok": False, "state": "no_callback_completed"}, status=409)
             self.deliveries += 1
+            self.tool_done_deliveries += int(tool_done)
             if item.direct_result:
                 self.direct_deliveries += 1
+            elif send_only:
+                self.send_only_deliveries += 1
             return web.json_response({"ok": True, "state": "callbacks_notified"})
         except Exception as error:
             self.delivery_errors += 1
@@ -920,4 +1149,6 @@ class NativePlainRequestHooks:
 
     def routes(self):
         return [web.post("/runtime/plain-request", self.prepare), web.post("/runtime/plain-response", self.respond),
-                web.post("/runtime/plain-decorating", self.decorate), web.post("/runtime/plain-delivered", self.delivered)]
+                web.post("/runtime/plain-decorating", self.decorate), web.post("/runtime/plain-delivered", self.delivered),
+                web.post("/runtime/plain-tool", self.tool_rounds.invoke), web.post("/runtime/plain-tool-cancel", self.tool_rounds.cancel),
+                web.post("/runtime/media-wait-text", self.media_wait_text)]

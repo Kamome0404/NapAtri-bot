@@ -1,7 +1,7 @@
 // Only launch recognized local installations selected by the operator. No
 // arbitrary commands/arguments, login password, package installer, UAC or QQ kill.
 import { execFile, execFileSync, spawn } from 'node:child_process'
-import { closeSync, existsSync, lstatSync, openSync, realpathSync } from 'node:fs'
+import { closeSync, existsSync, lstatSync, openSync, readdirSync, readFileSync, realpathSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 const candidates = Object.freeze({
   napcat: [
@@ -16,6 +16,23 @@ const goodPath = p => typeof p === 'string' && /^[A-Za-z]:[\\/]/u.test(p) && !/[
 function noLink(path,type) {
   try { const s = lstatSync(path); return !s.isSymbolicLink() && (type === 'dir' ? s.isDirectory() : s.isFile()) }
   catch { return false }
+}
+// 2026-12-08：NapCat 的 onebot11_<uin>.json 就是登录过的账号。拉起时带
+// -QuickLogin -Uin <uin>，有保存的登录态就不用再扫码；失败只会退回二维码。
+const ACCOUNT_FILE = /^onebot11_(\d{5,20})\.json$/u
+function quickLoginUin(shellDir, row) {
+  let names
+  try { names = readdirSync(join(shellDir, 'config')) } catch { return '' }
+  const uins = names.map(name => ACCOUNT_FILE.exec(name)?.[1]).filter(Boolean)
+  const expected = String(row?.expectedBot || '').trim()
+  if (expected && uins.includes(expected)) return expected
+  return uins.length === 1 ? uins[0] : ''
+}
+function launcherTail(cwd, max = 6) {
+  try {
+    const raw = readFileSync(join(cwd, 'napatri-launcher.log'), 'utf8').replace(/\u001b\[[0-9;]*m/gu, '')
+    return raw.split(/\r?\n/).map(line => line.replace(/\s+$/u, '')).filter(line => line.trim() && !/[▄█]/u.test(line)).slice(-max).join('\n').slice(-700)
+  } catch { return '' }
 }
 export function inspectLauncher(kind,path) {
   if (process.platform !== 'win32' || !Object.hasOwn(candidates,kind) || !goodPath(path) || !noLink(path,'dir')) return null
@@ -75,7 +92,9 @@ export function localLauncherManager({ spawnProcess = spawn, inspect = inspectLa
     const entry = row && children.get(row.id)
     // 控制台重启后 children 会丢；NapCat 可能仍在跑，用进程检查兜底，避免误报“登录器没运行”。
     const running = entry?.state === 'started' || (!!info && guildRunning())
-    return { available:!!info, entry:info?.entry || '', running, stage:entry?.state || (info ? (running ? 'started' : 'registered') : 'not_configured') }
+    // 2026-12-08：启动器 powershell 很快会退，但 QQ 还在跑；以进程为准，别把 stage 钉在 exited。
+    const stage = running ? 'started' : (entry?.state || (info ? 'registered' : 'not_configured'))
+    return { available:!!info, entry:info?.entry || '', running, stage }
   }
   async function start(row) {
     const info = inspectProfile(row)
@@ -87,12 +106,18 @@ export function localLauncherManager({ spawnProcess = spawn, inspect = inspectLa
     let command = isBat ? 'cmd.exe' : join(info.path,info.entry)
     let args = isBat ? ['/d','/c','launcher-user.bat'] : []
     let cwd = info.path
+    let quickLogin = ''
     if (isBat) {
       const bypass = bypassEntry(info.path)
       if (bypass) {
         // 已经有 NapCat 进程在跑（比如手动启动过）就不再拉第二个。
         if (guildRunning()) { children.set(row.id,{ state:'started' }); return status(row) }
         command = bypass.cmd; args = bypass.args; cwd = bypass.cwd
+        // 2026-12-08：走 deploy\start.ps1 时补 -QuickLogin -Uin，省掉重新扫码。
+        if (/powershell\.exe$/iu.test(bypass.cmd)) {
+          quickLogin = quickLoginUin(info.path, row)
+          if (quickLogin) args = [...args, '-QuickLogin', '-Uin', quickLogin]
+        }
       }
     }
     // Fixed command, no interpolation into cmd; the selected directory is
@@ -115,7 +140,22 @@ export function localLauncherManager({ spawnProcess = spawn, inspect = inspectLa
       child.on('error',()=>{ entry.state='error'; reject(Error('Windows 未能启动该登录器。')) })
       child.once('exit',()=>{ entry.state='exited' })
     })
-    return status(row)
+    // 2026-12-08：只等到 spawn 不算拉起成功，等 QQ 进程真的出现再把结果告诉界面。
+    const up = await new Promise(resolve => {
+      const deadline = Date.now() + 12000
+      const tick = () => {
+        if (guildRunning()) return resolve(true)
+        if (Date.now() >= deadline) return resolve(false)
+        setTimeout(tick, 300)
+      }
+      setTimeout(tick, 300)
+    })
+    if (!up) {
+      children.delete(row.id)
+      const tail = launcherTail(cwd)
+      throw Error('登录器没有起来（12 秒内没看到 QQ 进程）。' + (tail ? '\n' + tail : ''))
+    }
+    return { ...status(row), quickLogin }
   }
   async function restart(row) {
     const info = inspectProfile(row)

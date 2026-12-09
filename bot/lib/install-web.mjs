@@ -8,6 +8,14 @@ import { createOfficialQrDraft } from './qq-official-enrollment.mjs'
 import { portableModuleView, savePortableMediaSettings, savePortableSpaceSettings } from './release-feature-spec.mjs'
 
 const BASE = '/api/install'
+// 2026-12-08：界面上的「管理者 QQ」只写 installation.ownerUid，而 autobio / 情绪影子
+// 等按顶层 owners[0] 找主人；保存时顺手对齐，避免「填了却仍报 owner missing」。
+function ownerListPatch(current, installation) {
+  const owner = String(installation?.ownerUid || '').trim()
+  if (!/^[1-9]\d{4,19}$/u.test(owner)) return {}
+  const rest = Array.isArray(current.owners) ? current.owners.map(String).filter(id => id !== owner) : []
+  return { owners: [owner, ...rest] }
+}
 const local = url => ['127.0.0.1', 'localhost', '[::1]'].includes(new URL(url).hostname)
 const answer = (code, body) => ({ code, body })
 const ok = payload => answer(200, { ok: true, ...payload })
@@ -86,13 +94,15 @@ export function createInstallRoutes({ home, configPath, installed, snapshot, can
     if (applying) return invalid('正在保存另一项设置。', 409)
     applying = true
     try {
-      if (!await canChange()) return invalid('请先停止 NapAtri 机器人再切换角色或修改 QQ 范围。', 409)
+      // 2026-12-08：允许机器人运行中保存；改动在下次启动才生效，不再强制先停。
+      const restartNeeded = !(await canChange())
       const current = snapshot()
       if (b.version !== current.version) return invalid('配置已在别处修改，请刷新后再保存。', 409)
       const next = doWrite(current.cfg)
       if (next) replaceJson(configPath, next.cfg)
       next?.afterSave?.()
-      return ok({ ...status(), applied: next?.applied || '', ...next?.detail })
+      return ok({ ...status(), applied: next?.applied || '', ...next?.detail, needsRestart: restartNeeded,
+        ...(restartNeeded ? { msg: '已保存；重启 NapAtri 后生效（当前运行中的连接不受影响）。' } : {}) })
     } catch (e) { return invalid(e.message || '保存失败。') }
     finally { applying = false }
   }
@@ -117,9 +127,11 @@ export function createInstallRoutes({ home, configPath, installed, snapshot, can
       if (applying || qr.busy()) return invalid('已有一个接入操作；请先保存或取消旧的扫码。',409)
       applying=true
       try {
-        if (!await canChange()) return invalid('请先停止当前 NapAtri 连接，再绑定官方机器人。',409)
+        // 2026-12-08：不再要求先停连接；绑定完成后重启 NapAtri 生效。
+        const restartNeeded = !(await canChange())
         if (body.version !== snapshot().version) return invalid('接入配置已更新，请刷新。',409)
-        return ok(await qr.start())
+        return ok({ ...(await qr.start()), needsRestart: restartNeeded,
+          ...(restartNeeded ? { msg: '官方机器人扫码已就绪；保存后需重启 NapAtri 生效。' } : {}) })
       } catch(e) { return invalid(e.message) }
       finally { applying=false }
     }
@@ -147,7 +159,7 @@ export function createInstallRoutes({ home, configPath, installed, snapshot, can
       try {
         if (await probeOneBot(active)) return ok({ status:launchers.status(active),stage:'already_connected',msg:'当前账号已经连通，未重复启动。' })
         const launch = await launchers.start(active)
-        return ok({ status:launch,stage:'launcher_started',msg:'已拉起登录器。登录由该登录器完成；账号在线以连接核验为准。' })
+        return ok({ status:launch,stage:'launcher_started',msg:(launch.quickLogin?'已拉起登录器（用保存的登录态免扫码）。':'已拉起登录器。')+'账号在线以连接核验为准。' })
       } catch(e) { return invalid(e.message) }
       finally { applying=false }
     }
@@ -157,7 +169,7 @@ export function createInstallRoutes({ home, configPath, installed, snapshot, can
       applying=true
       try {
         const status = await launchers.restart(active)
-        return ok({ status,stage:'restarted',msg:'已重启 NapCat。请等它生成新二维码，再重新扫码登录。' })
+        return ok({ status,stage:'restarted',msg:'已重启 NapCat；有保存的登录态会自动登录，否则会生成新二维码。' })
       } catch(e) { return invalid(e.message) }
       finally { applying=false }
     }
@@ -241,14 +253,16 @@ export function createInstallRoutes({ home, configPath, installed, snapshot, can
         if (active.kind !== 'onebot') throw Error('QQ 官方不使用个人 QQ 管理者或好友范围设置。')
         const v = installOperatorSettings({ allowedGroups:current.installation?.allowedGroups || [],...body,
           botUid:active.expectedBot,wsUrl:'ws://127.0.0.1:3001',token:'' })
-        return {cfg:{...current,installation:{...current.installation,...v.installation}}}
+        const installation = { ...current.installation, ...v.installation }
+        return { cfg: { ...current, installation, ...ownerListPatch(current, installation) } }
       }
       const v = installOperatorSettings({ allowedGroups:current.installation?.allowedGroups || [], ...body })
       const sameGateway = v.wsUrl === gatewayUrl(current.napcat?.wsUrl)
       const token = v.token || (sameGateway ? current.napcat?.token || '' : '')
       if (gatewayNeedsToken(v.wsUrl) && !token) throw Error('非本机 NapCat 地址需要该网关的访问令牌。')
+      const installation = { ...current.installation, ...v.installation }
       const next = { ...current, napcat: { ...current.napcat, wsUrl: v.wsUrl, token },
-        installation: { ...current.installation, ...v.installation } }
+        installation, ...ownerListPatch(current, installation) }
       return { cfg: next }
     })
     if (path === BASE + '/activate') return update(body, current => {

@@ -7,12 +7,14 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 from aiocqhttp import Event
-from aiocqhttp.exceptions import ActionFailed
-from astrbot.core.message.components import AtAll, File, Forward, Image, Plain, Record, Reply, Unknown, Video
+from aiocqhttp.exceptions import ActionFailed, ApiNotAvailable
+from astrbot.core.message.components import At, AtAll, File, Forward, Image, Plain, Record, Reply, Unknown, Video
+from astrbot.core.platform.sources.aiocqhttp.aiocqhttp_platform_adapter import AiocqhttpAdapter
 from astrbot.core.platform.message_type import MessageType
 
 from native_inbound_components import materialized_part, media_payload, structured_message
 from native_ingress import NativeIngress
+from native_onebot import NativeOneBotBinding
 
 
 class ComponentTests(unittest.TestCase):
@@ -52,6 +54,37 @@ class ComponentTests(unittest.TestCase):
 
 
 class DispatchTests(unittest.IsolatedAsyncioTestCase):
+    async def test_plain_at_survives_without_gateway_nickname_permission(self):
+        class FixtureAdapter:
+            bot = SimpleNamespace(call_action=AsyncMock(side_effect=ApiNotAvailable("no eager read")))
+            convert_message = AiocqhttpAdapter._convert_handle_message_event
+
+            @staticmethod
+            def create_event(message):
+                return SimpleNamespace(message_obj=message, unified_msg_origin="fixture:GroupMessage:12347",
+                                       set_extra=Mock())
+
+        socket = object()
+        lifecycle = SimpleNamespace(astrbot_config_mgr=SimpleNamespace(get_conf=lambda _: {}),
+                                    event_bus=SimpleNamespace(_apply_session_isolation=Mock()))
+        bridge = NativeOneBotBinding(SimpleNamespace(descriptor={"account": "12345"}, socket=socket,
+                                                    connected=True, lifecycle=lifecycle))
+        bridge.adapter, bridge.socket, bridge.lease, bridge.verified = FixtureAdapter(), socket, "proof", True
+        bridge.bind_event_read = Mock()
+        packet = {"post_type": "message", "message_type": "group", "self_id": 12345, "group_id": 12347,
+                  "message_id": 65432, "user_id": 12346, "sender": {"user_id": 12346}, "message": [
+                      {"type": "at", "data": {"qq": "12345"}}, {"type": "text", "data": {"text": "hello"}}
+                  ]}
+        event = await bridge.plain_event({"lease": "proof", "packet": packet}, "group")
+        self.assertEqual([type(part) for part in event.message_obj.message], [At, Plain])
+        self.assertEqual(str(event.message_obj.message[0].qq), "12345")
+        self.assertTrue(event.is_at_or_wake_command)
+        bridge.adapter.bot.call_action.assert_not_awaited()
+        packet["message"] = [{"type": "text", "data": {"text": "plain name only"}}]
+        name = await bridge.plain_event({"lease": "proof", "packet": packet}, "group")
+        self.assertEqual([type(part) for part in name.message_obj.message], [Plain])
+        self.assertFalse(name.is_at_or_wake_command)
+
     async def test_real_notice_shape_is_dispatched_once_only_when_granted(self):
         pocket = SimpleNamespace(unified_msg_origin="qq:FriendMessage:12346")
         onebot = SimpleNamespace(notice_event=AsyncMock(return_value=pocket), current=lambda *_: True)

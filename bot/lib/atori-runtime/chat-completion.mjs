@@ -18,6 +18,36 @@ const MAX_TOOL_RESULT_BYTES = 4_096
 const TOOL_ID = /^[A-Za-z0-9_.-]{1,128}$/
 const TOOLSETS = [...Object.values(evidenceSchemas), actionSchemas]
 const TOOL_NAMES = new Set(TOOLSETS.flat().map(tool => tool.function.name))
+const replyToolsets = new WeakSet()
+const TOOL_WIRE_NAME = /^[A-Za-z0-9_-]{1,64}$/u
+const toolsetKnown = tools => TOOLSETS.includes(tools) || replyToolsets.has(tools)
+const toolNameAllowed = (name, tools) => tools ? tools.some(spec => spec.function.name === name) : TOOL_NAMES.has(name)
+
+// Register a detached declaration only at the authenticated SDK bridge. This
+// does not grant invocation; the original turn still holds a one-use ticket.
+export function verifiedReplyToolset(offered) {
+  if (!Array.isArray(offered) || offered.length < 1 || offered.length > 8) return null
+  try {
+    const bytes = JSON.stringify(offered)
+    if (Buffer.byteLength(bytes, 'utf8') > 12_000) return null
+    const names = new Set(), tools = []
+    const freeze = value => {
+      if (value && typeof value === 'object') { for (const field of Object.values(value)) freeze(field); Object.freeze(value) }
+      return value
+    }
+    for (const spec of JSON.parse(bytes)) {
+      const def = spec?.function
+      if (spec?.type !== 'function' || !def || typeof def !== 'object' || typeof def.name !== 'string' ||
+          !TOOL_WIRE_NAME.test(def.name) || names.has(def.name) || typeof def.description !== 'string' ||
+          !def.parameters || typeof def.parameters !== 'object' || Array.isArray(def.parameters)) return null
+      names.add(def.name)
+      tools.push(freeze({ type:'function', function:{name:def.name,description:def.description,parameters:def.parameters} }))
+    }
+    Object.freeze(tools);replyToolsets.add(tools)
+    return tools
+  } catch { return null }
+}
+export const isVerifiedReplyToolset = tools => replyToolsets.has(tools)
 const USAGE_FIELDS = ['prompt_tokens', 'completion_tokens', 'total_tokens', 'prompt_cache_hit_tokens', 'prompt_cache_miss_tokens']
 const EFFORTS = new Set(['low', 'high', 'max'])
 const textFits = (text, bytes) => typeof text === 'string' && text.length <= bytes && Buffer.byteLength(text, 'utf8') <= bytes
@@ -34,7 +64,7 @@ export function completionUsage(input) {
 }
 
 /** Only retain the fields used to continue this exact provider tool call. */
-function projectAssistantToolStep(message, thinking) {
+function projectAssistantToolStep(message, thinking, tools) {
   if (message?.role !== 'assistant') return 'message_role'
   if (!Array.isArray(message.tool_calls) || message.tool_calls.length !== 1) return 'tool_count'
   const item = message.tool_calls[0]
@@ -42,7 +72,7 @@ function projectAssistantToolStep(message, thinking) {
   const name = item?.function?.name
   const raw = item?.function?.arguments
   if (type !== 'function' || typeof id !== 'string' || id.length > 128 || !TOOL_ID.test(id) || id !== id.trim() ||
-      !TOOL_NAMES.has(name)) return 'tool_identity'
+      !toolNameAllowed(name, tools)) return 'tool_identity'
   if (!textFits(raw, MAX_TOOL_ARGUMENT_BYTES)) return 'tool_arguments_shape'
   const content = message.content ?? null
   if (content !== null && !textFits(content, MAX_TOOL_RESULT_BYTES)) return 'tool_content_shape'
@@ -56,8 +86,8 @@ function projectAssistantToolStep(message, thinking) {
   return { call, assistant }
 }
 
-export function assistantToolStep(message, thinking) {
-  const step = projectAssistantToolStep(message, thinking)
+export function assistantToolStep(message, thinking, tools) {
+  const step = projectAssistantToolStep(message, thinking, tools)
   return typeof step === 'string' ? null : step
 }
 
@@ -77,7 +107,7 @@ function wireMessages(input, thinking, tools) {
     const row = input[i]
     if (row?.role === 'assistant' && row.tool_calls != null) {
       if (!tools || (last !== 'user' && last !== 'tool') || ids.size >= 2) return null
-      const step = assistantToolStep(row, thinking)
+      const step = assistantToolStep(row, thinking, tools)
       const reply = input[++i]
       if (!step || !tools.some(spec => spec.function.name === step.call.function.name) || ids.has(step.call.id) || reply?.role !== 'tool' || reply.tool_call_id !== step.call.id ||
           !textFits(reply.content, MAX_TOOL_RESULT_BYTES) || !reply.content.trim()) return null
@@ -152,7 +182,7 @@ export function createChatCompletion({ route, fetchImpl = globalThis.fetch, maxR
 
   function prepare(request) {
     const { messages, tools, toolChoice, maxTokens, signal, routeRev: requestedRoute } = request ?? {}
-    const withTools = TOOLSETS.includes(tools)
+    const withTools = toolsetKnown(tools)
     if (requestedRoute !== routeRev || !(signal instanceof AbortSignal) || !Number.isSafeInteger(maxTokens) ||
         maxTokens < 1 || maxTokens > MAX_OUTPUT_TOKENS ||
         (withTools ? toolChoice !== 'auto' && toolChoice !== 'none' : tools !== undefined || toolChoice !== undefined)) return null
@@ -195,7 +225,7 @@ export function createChatCompletion({ route, fetchImpl = globalThis.fetch, maxR
       if (!thinking && message.reasoning_content != null && message.reasoning_content !== '') return invalid('provider_mode', usage)
       if (choice.finish_reason === 'tool_calls') {
         if (!tools || toolChoice !== 'auto') return invalid('provider_protocol', usage, 'tool_when_disabled')
-        const step = projectAssistantToolStep(message, thinking)
+        const step = projectAssistantToolStep(message, thinking, tools)
         if (typeof step === 'string') return invalid('provider_protocol', usage, step)
         return tools.some(spec => spec.function.name === step.call.function.name) ? Object.freeze({ kind: 'tool', ...step, usage })
           : invalid('provider_protocol', usage, 'tool_identity')
@@ -211,7 +241,7 @@ export function createChatCompletion({ route, fetchImpl = globalThis.fetch, maxR
     messageBudget(maxTokens, toolset = false) {
       // Leave exactly the envelope outside the serialized messages array.
       const tools = toolset === true ? schemas : toolset || undefined
-      if (tools && !TOOLSETS.includes(tools)) throw new TypeError('unrecognized_toolset')
+      if (tools && !toolsetKnown(tools)) throw new TypeError('unrecognized_toolset')
       return maxRequestBytes - (bytes(encode([], maxTokens, tools, 'auto')) - 2)
     },
     fitsRequest(request) {

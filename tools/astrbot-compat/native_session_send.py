@@ -16,6 +16,7 @@ import secrets
 from contextlib import contextmanager
 from native_hook_registry import enabled_on_session
 from native_limits import read_limits
+from native_plugin_clock import clock_allows_send
 
 PROTOCOL = "napatri-configured-session-v1"
 NOTICE_PROTOCOL = "napatri-notice-session-v1"
@@ -148,6 +149,9 @@ class ConfiguredSessionDelivery:
 
     async def send(self, session, kind, peer, chain, *, notice=None, direct=None, event_direct=False):
         from aiocqhttp.exceptions import ApiNotAvailable
+        if not clock_allows_send():
+            self.denied += 1
+            raise ApiNotAvailable("This scheduled callback does not own a current background send")
         limits = read_limits()
         if notice is not None and not limits["noticeSend"]:
             self.denied += 1
@@ -189,7 +193,7 @@ class ConfiguredSessionDelivery:
             body["noticeScope"] = notice.token
         if (not 0 < len(batches) <= MAX_SENDS or len(json.dumps(body, ensure_ascii=False).encode("utf-8")) > MAX_WIRE_BYTES
                 or not self.onebot.platform_is_ready(socket, lease) or len(self.pending) >= 6 or not valid_notice()
-                or active_owner() is not owner or owner.star_cls is not instance):
+                or not clock_allows_send() or active_owner() is not owner or owner.star_cls is not instance):
             self.denied += 1
             raise ApiNotAvailable("The configured QQ session is no longer available or the message exceeds bridge limits")
         nonce = secrets.token_hex(16)

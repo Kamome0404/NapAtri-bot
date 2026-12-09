@@ -13,6 +13,7 @@ import secrets
 import time
 from collections import Counter, OrderedDict
 from contextlib import aclosing, nullcontext
+from copy import deepcopy
 
 from aiocqhttp import Event
 from aiocqhttp.exceptions import ActionFailed, ApiNotAvailable
@@ -103,7 +104,8 @@ class NativeIngress:
         if row and row[0] is socket and row[1] == frame.get("lease") and not row[2].done():
             row[2].set_result(frame.get("allowed") is True)
 
-    async def retention_current(self, socket, lease, source, *, waiting=False, response_media=None):
+    async def retention_current(self, socket, lease, source, *, waiting=False, response_media=None, conversation_view=None,
+                                reply_tools=None, waiter_delivery=None, mixed_wait_text=None):
         if (not self.runtime.onebot.current(socket, lease) or len(self.retention_waiters) >= 48
                 or not isinstance(source, str) or not REQUEST_ID.fullmatch(source)):
             return False
@@ -111,9 +113,19 @@ class NativeIngress:
         waiter = asyncio.get_running_loop().create_future()
         self.retention_waiters[nonce] = (socket, lease, waiter)
         try:
+            media_identity = mixed_wait_text or waiter_delivery or response_media or reply_tools
+            if mixed_wait_text:
+                purpose = "media-wait-text"
+            elif waiter_delivery:
+                purpose = "sdk-waiter"
+            elif reply_tools:
+                purpose = "reply-tools"
+            else:
+                purpose = "conversation-view" if conversation_view else "reply-media" if response_media else "waiting" if waiting else "observation"
             await socket.send_json({"kind": "onebot_retention_probe", "id": nonce, "lease": lease,
-                                    "source": source, "purpose": "reply-media" if response_media else "waiting" if waiting else "observation",
-                                    **({"mediaIdentity": response_media} if response_media else {})})
+                                    "source": source, "purpose": purpose,
+                                    **({"mediaIdentity": media_identity} if media_identity else {}),
+                                    **({"conversationIdentity": conversation_view} if conversation_view else {})})
             return bool(await asyncio.wait_for(waiter, timeout=0.9) and self.runtime.onebot.current(socket, lease))
         except (ConnectionError, TimeoutError):
             return False
@@ -162,7 +174,7 @@ class NativeIngress:
                 row[7].cancel()
         return row
 
-    def remember(self, scope, socket, lease, identity, event, stopped, byte_cost=0, result_cost=0):
+    def remember(self, scope, socket, lease, identity, event, stopped, byte_cost=0, result_cost=0, *, attachment=None):
         stamp = time.monotonic()
         for key, row in tuple(self.observed.items()):
             if row[0] <= stamp:
@@ -172,7 +184,7 @@ class NativeIngress:
         if len(self.observed) < MAX_OBSERVATIONS and self.rich_event_bytes + cost <= 24 * 1024 * 1024:
             lifetime = 55 if cost else 110
             timer = asyncio.get_running_loop().call_later(lifetime, self.forget_observed, scope) if cost else None
-            self.observed[scope] = stamp + lifetime, socket, lease, identity, event, stopped, cost, timer
+            self.observed[scope] = stamp + lifetime, socket, lease, identity, event, stopped, cost, timer, attachment
             self.rich_event_bytes += cost
 
     def take_observed(self, scope, socket, lease, fresh):
@@ -183,6 +195,24 @@ class NativeIngress:
             return fresh, False
         self.forget_observed(scope)
         return row[4], row[5]
+
+    def copy_wait_attachment(self, scope, socket, lease, event):
+        """Reuse prepared SDK components without consuming the normal event."""
+        row = self.observed.get(scope)
+        if row is None:
+            return True  # Metadata projection only; no fetch triggered by this hook.
+        _, source_socket, source_lease, identity, observed, stopped, *_ = row
+        if (row[0] <= time.monotonic() or source_socket is not socket or source_lease != lease or stopped
+                or identity != event_identity(event) or identity != event_identity(observed)
+                or not self.runtime.onebot.current(socket,lease)):
+            return False
+        prepared = row[8]
+        if prepared is not None:
+            parts,status,byte_count = prepared
+            event.message_obj.message = deepcopy(parts)
+            event.set_extra('napatri_media_status',deepcopy(status))
+            event.set_extra('napatri_media_bytes',byte_count)
+        return True
 
     async def receive(self, socket, frame):
         onebot = self.runtime.onebot
@@ -319,6 +349,7 @@ class NativeIngress:
         media_bytes = 0
         offered_request = None
         offered_result = None
+        attachment = None
         identity = event_identity(event)
         event.send = no_send
         event.set_extra("_napatri_non_dispatch_event", True)
@@ -333,6 +364,10 @@ class NativeIngress:
                 self.observer_denied += 1
                 return
             media_bytes = event.get_extra("napatri_media_bytes", 0)
+            if kind == "message" and event.get_extra("napatri_inbound_components") is not None:
+                # Later plugin callbacks may rewrite their event; the waiter
+                # only borrows data prepared by the original ingress reader.
+                attachment = (deepcopy(event.message_obj.message),deepcopy(event.get_extra("napatri_media_status",{})),media_bytes)
             with event_context(event), self.runtime.plain_request.message_scope(event) as config:
                 deferred = defer_to_wait(event, kind, config)
                 handlers = [(h, p, p.star_cls) for h, p in entry_handlers(config)
@@ -421,5 +456,5 @@ class NativeIngress:
                 if offered_result is not None:
                     event.set_extra("_napatri_sdk_entry_result", offered_result)
                 self.remember(token, socket, lease, identity, event, stopped, media_bytes,
-                              result_cost=offered_result[3][2] if offered_result is not None else 0)
+                              result_cost=offered_result[3][2] if offered_result is not None else 0, attachment=attachment)
             await self.notify(socket, lease, token, stopped=kind != "notice" and saved and stopped, decision=True)

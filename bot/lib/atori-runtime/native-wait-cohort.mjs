@@ -4,7 +4,10 @@ export function createPluginWaitCohort(initial, {eligible, live, text, dependenc
   const seed=[...initial], rows=[...seed], controller=new AbortController()
   const deps=new Set(seed.flatMap(dependencies))
   const messageId=row=>String(row?.packet?.message_id??'')
-  let receiver, next=seed.length, working=false, settled=false
+  let receiver, attachmentBoundary, next=seed.length, working=false, settled=false
+  function attachBoundary(test){
+    if(!settled&&!controller.signal.aborted&&typeof test==='function'&&!attachmentBoundary)attachmentBoundary=test
+  }
   const current=()=>{
     if(controller.signal.aborted)return false
     try{return live(rows)===true}catch{return false}
@@ -30,8 +33,14 @@ export function createPluginWaitCohort(initial, {eligible, live, text, dependenc
     if(receiver===null&&rows.length>seed.length)controller.abort('wait_followup_unavailable')
     else void pump()
   }
-  function refresh(prefix,blocked=false){
+  function refresh(prefix,blocked=false,exactBarrier){
     if(settled||controller.signal.aborted)return
+    if(blocked&&exactBarrier&&attachmentBoundary&&!working&&next===rows.length&&
+       Array.isArray(prefix)&&prefix.length===rows.length&&rows.every((row,i)=>row===prefix[i])){
+      let kept=false
+      try{kept=attachmentBoundary(exactBarrier)===true}catch{}
+      if(kept){controller.abort('wait_attachment_boundary');return}
+    }
     if(blocked||!Array.isArray(prefix)||prefix.length<rows.length||prefix.length>8||
       rows.some((row,i)=>row!==prefix[i])||prefix.some(row=>!eligible(row))||
       prefix.reduce((size,row)=>size+Buffer.byteLength(text(row),'utf8'),0)>12000){
@@ -48,7 +57,7 @@ export function createPluginWaitCohort(initial, {eligible, live, text, dependenc
   }
   async function prepare(port){
     try{
-      const native=await port(seed.map(row=>row.packet),{current,signal:controller.signal,attachFollow})
+      const native=await port(seed.map(row=>row.packet),{current,signal:controller.signal,attachFollow,attachBoundary})
       if(!native||!current()||native.current?.()!==true)return null
       const ids=Array.isArray(native.memberIds)?native.memberIds:seed.map(messageId)
       if(ids.length!==rows.length||ids.some((value,i)=>value!==messageId(rows[i])))return null

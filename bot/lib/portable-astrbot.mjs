@@ -4,8 +4,9 @@ import { spawn } from 'node:child_process'
 import { createHmac, randomBytes } from 'node:crypto'
 import { closeSync, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, statSync } from 'node:fs'
 import { join } from 'node:path'
-import { createNativeRuntimeLink } from './portable-astrbot-runtime.mjs'
+import { CONVERSATION_VIEW_PROTOCOL, createNativeRuntimeLink } from './portable-astrbot-runtime.mjs'
 import { planDecoratedResult } from './portable-astrbot-send.mjs'
+import { verifiedReplyToolset } from './atori-runtime/chat-completion.mjs'
 
 const PROTOCOL = 'napatri-astrbot-v1', VERSION = '4.30.3'
 const PIP_INDEXES = Object.freeze(new Set([
@@ -17,6 +18,33 @@ const TOKEN = /^[a-f\d]{64}$/u, NONCE = /^[a-f\d]{32}$/u
 const qq = v => /^[1-9]\d{4,19}$/u.test(v)
 const mid = v => /^-?[1-9]\d{0,19}$/u.test(v)
 const literal = s => typeof s === 'string' && !!s.trim() && !/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/u.test(s)
+
+// A standalone SDK pre-model stop on pure text doesn't describe an already
+// proved NapAtri name call. Keep this policy local to the existing reply lane;
+// never give a plugin, a packet, or a model a new destination or send right.
+export function preservesNamedReply(result, packets, current) {
+  if (result?.stopped !== true || !['wait','request'].includes(result.stopPhase) ||
+      typeof current !== 'function' || current() !== true || result.current?.() !== true ||
+      !Array.isArray(packets) || !packets.length || packets.length > 8) return false
+  const first = packets[0], same = (a,b) => String(a??'') === String(b??'')
+  const ids = packets.map(packet => String(packet?.message_id??''))
+  if (new Set(ids).size !== packets.length || result.memberIds !== undefined &&
+      (!Array.isArray(result.memberIds) || result.memberIds.length !== ids.length || ids.some((id,i)=>id!==result.memberIds[i]))) return false
+  if (!packets.every((p,i)=>{
+    if (p?.post_type!=='message' || p.message_type!=='group' || !mid(ids[i]) ||
+        !['self_id','user_id','group_id'].every(key=>qq(p[key])&&same(p[key],first[key])) || same(p.self_id,p.user_id) ||
+        p._p3Claimed!==true || p._p3Decision?.recipient!=='bot' || p._groupReaderDecision?.recipient!=='bot' ||
+        p._groupReaderDecision.action!=='reply' || !Array.isArray(p.message) || !p.message.length ||
+        !p.message.every(part=>part?.type==='text' && typeof part.data?.text==='string')) return false
+    const text = p.message.map(part=>part.data.text).join('').trim()
+    return literal(text) && !/^[\/#]/u.test(text)
+  })) return false
+  return packets.some((p,i)=>{
+    const proof=p._groupReaderDecision
+    return (proof.reasonCode??proof.reason)==='direct_vocative' &&
+      Array.isArray(proof.evidenceIds) && proof.evidenceIds.length===1 && String(proof.evidenceIds[0])===ids[i]
+  })
+}
 const offline = () => ({ok:false, state:'offline', msg:'AstrBot 插件组件未运行。普通聊天不受影响。'})
 const VIEW_JWT = '[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+'
 const VIEW_ASSET = new RegExp('^/api/v1/plugins/[^/]+/views/[^/]+/_t/'+VIEW_JWT+'/')
@@ -148,6 +176,10 @@ export function createAstrBotBridge(home,{fetcher=fetch,now=Date.now,read=null}=
   const root=join(home,'data','astrbot-compat'), endpoint=join(root,'endpoint.json')
   const progress=createComponentProgress(root,{clock:now})
   let known, reading, starting, nativeLink
+  const mixedWindows=new Map(),textWaits=new Map()
+  const attachmentKinds=new Set(['image','record','voice','video','file','forward','face','mface'])
+  const isAttachment=packet=>Array.isArray(packet?.message)&&packet.message.some(part=>attachmentKinds.has(part?.type))
+  const actorKey=packet=>JSON.stringify([packet.message_type,packet.self_id,packet.group_id??'',packet.user_id].map(String))
   const completed=new Map()
   function binding(){
     try {
@@ -167,7 +199,8 @@ export function createAstrBotBridge(home,{fetcher=fetch,now=Date.now,read=null}=
     })
     const chunks=[]; let bytes=0
     if(!r.headers.get('content-type')?.startsWith('application/json')) throw Error('unexpected host response')
-    const typed=path==='/runtime/plain-decorating'&&body?.allowStructured===true||path==='/runtime/plain-request'&&body?.allowEntryResult===true
+    const typed=(path==='/runtime/plain-decorating'||path==='/runtime/plain-tool')&&body?.allowStructured===true||
+      path==='/runtime/plain-request'&&body?.allowEntryResult===true
     const maxBytes=typed?12*1024*1024:2_000_000
     for await(const c of r.body){bytes+=c.length; if(bytes>maxBytes)throw Error('host response too large');chunks.push(c)}
     const data=JSON.parse(Buffer.concat(chunks).toString('utf8'))
@@ -198,7 +231,7 @@ export function createAstrBotBridge(home,{fetcher=fetch,now=Date.now,read=null}=
         phase==='python_missing'?'找不到 Windows Python 3.12。安装后再点启动。':'插件组件未启动，详情见本机组件日志。'}:{}),version:VERSION,
       ...(detail?{progress:detail}:{})}
   }
-  async function run({packet,text,role,bot,current,send,secret,deliverNative,canAtAll,canCrossGroup}){
+  async function run({packet,text,role,bot,current,send,secret,deliverNative,manageNative,forwardNative,canAtAll,canCrossGroup}){
     if(!text || current()!==true)return false
     const bound=binding()
     if(!bound)return false
@@ -219,7 +252,7 @@ export function createAstrBotBridge(home,{fetcher=fetch,now=Date.now,read=null}=
     const nonce=randomBytes(16).toString('hex')
     const native=nativeLink?.nativeCommand(bound.instance,packet)
     const stillCurrent=()=>current()===true&&binding()?.instance===bound.instance
-    const writer=native?nativeLink.openCommandReply({instance:bound.instance,packet,current:stillCurrent,deliver:deliverNative,canAtAll,canCrossGroup}):null
+    const writer=native?nativeLink.openCommandReply({instance:bound.instance,packet,current:stillCurrent,deliver:deliverNative,manage:manageNative,forward:forwardNative,canAtAll,canCrossGroup}):null
     const body={text,kind:packet.message_type,nonce,...(!match?{discover:true}:{}),...(native?{native:writer?{...native,replyTicket:writer.ticket}:native}:{peer:opaque('peer',uid),scope:opaque(packet.message_type,conversation,uid)})}
     let data
     try{data=await request(bound,'/dispatch',{method:'POST',timeout:writer?30_000:6200,body}).catch(()=>null)}
@@ -240,7 +273,7 @@ export function createAstrBotBridge(home,{fetcher=fetch,now=Date.now,read=null}=
     await send(message)
     return true
   }
-  async function plainWait({packets,current,signal,attachFollow}){
+  async function plainWait({packets,current,signal,attachFollow,attachBoundary,attachmentCurrent}){
     if(!nativeLink||signal?.aborted||current()!==true||!Array.isArray(packets)||!packets.length||packets.length>8)return null
     const bound=binding(),members=bound&&packets.map(packet=>nativeLink.nativeEvent(bound.instance,packet))
     const kind=members?.[0]?.packet.message_type
@@ -251,46 +284,87 @@ export function createAstrBotBridge(home,{fetcher=fetch,now=Date.now,read=null}=
     const host=await identity(bound)
     const window=host?.nativeRuntime?.textWindow
     if(window?.protocol!=='napatri-plain-wait-v1'||kind==='group'&&!window.sourceKinds?.includes('group')||!stillCurrent())return null
-    const grant=nativeLink.openWaitGrants(bound.instance,packets,stillCurrent)
+    const sdkWaiter=window.sessionWaiterProtocol==='napatri-sdk-session-waiter-v1'
+    const grant=nativeLink.openWaitGrants(bound.instance,packets,stillCurrent,{sdkWaiter})
     if(!grant)return null
     const nonce=randomBytes(16).toString('hex'), launchIds=members.map(row=>String(row.packet.message_id))
-    const offered=[...launchIds]
+    const offered=[...launchIds],heldGrants=new Set()
     const liveFollowups=window.followupProtocol==='napatri-wait-followup-v1'&&typeof attachFollow==='function'
+    const key=actorKey(packets[0])
+    const readAttachment=sdkWaiter&&liveFollowups&&typeof attachBoundary==='function'&&typeof attachmentCurrent==='function'&&
+      window.attachmentFollowProtocol==='napatri-sdk-text-wait-attachment-v1'&&!textWaits.has(key)&&textWaits.size<16
+    const io=readAttachment?new AbortController():null, interrupted=readAttachment?Promise.withResolvers():null
+    const row=io?{bound,first:packets[0],last:packets.at(-1),nonce,lease,appending:false,offered:false,boundary:null,timer:null,
+      current:()=>binding()?.instance===bound.instance&&attachmentCurrent()===true}:null
     let accepting=liveFollowups, result
+    const clearRow=()=>{
+      if(row&&textWaits.get(key)===row)textWaits.delete(key)
+      clearTimeout(row?.timer)
+    }
     const cancel=()=>{
+      clearRow()
+      io?.abort()
       if(liveFollowups&&binding()?.instance===bound.instance){
         void request(bound,'/runtime/plain-wait-cancel',{method:'POST',timeout:1500,body:{nonce,lease}}).catch(()=>null)
       }
     }
-    signal?.addEventListener('abort',cancel,{once:true})
+    const onAbort=()=>{
+      interrupted?.resolve(null) // Retire the text result immediately, even if the read-only waiter is retained.
+      if(!row?.boundary||signal?.reason!=='wait_attachment_boundary')cancel()
+    }
+    signal?.addEventListener('abort',onAbort,{once:true})
     try{
-      const initial=request(bound,'/runtime/plain-wait',{method:'POST',timeout:83000,signal,body:{members:grant.members,nonce,liveFollowups}}).catch(()=>null)
+      if(row){
+        textWaits.set(key,row)
+        attachBoundary(packet=>{
+          if(!isAttachment(packet)||actorKey(packet)!==key||row.offered||row.boundary||row.appending||!row.current())return false
+          row.boundary=packet
+          row.timer=setTimeout(cancel,4500);row.timer.unref?.()
+          return true
+        })
+      }
+      const initial=request(bound,'/runtime/plain-wait',{method:'POST',timeout:83000,signal:io?.signal??signal,
+        body:{members:grant.members,nonce,liveFollowups,...(sdkWaiter?{sdkSessionWaiter:true}:{}),...(row?{attachmentFollow:true}:{})}}).catch(()=>null)
+      if(row)void initial.then(clearRow)
       if(typeof attachFollow==='function')attachFollow(liveFollowups?async(packet,position)=>{
         if(!accepting||position!==offered.length||position>=8||!stillCurrent())return false
-        const row=nativeLink.nativeEvent(bound.instance,packet), first=members[0].packet
-        if(!row?.readScope||row.lease!==lease||row.packet.message_type!==kind||String(row.packet.user_id)!==String(first.user_id)||
-          String(row.packet.group_id??'')!==String(first.group_id??''))return false
-        const mid=String(row.packet.message_id)
+        const member=nativeLink.nativeEvent(bound.instance,packet), first=members[0].packet
+        if(!member?.readScope||member.lease!==lease||member.packet.message_type!==kind||String(member.packet.user_id)!==String(first.user_id)||
+          String(member.packet.group_id??'')!==String(first.group_id??''))return false
+        const mid=String(member.packet.message_id)
         if(offered.includes(mid))return false
-        const fresh=nativeLink.openWaitGrants(bound.instance,[packet],stillCurrent)
+        const fresh=nativeLink.openWaitGrants(bound.instance,[packet],stillCurrent,{sdkWaiter})
         if(!fresh)return false
         offered.push(mid)
+        // The original SDK callback can start after append returns. Keep
+        // only its short second proof alive until the window settles.
+        if(sdkWaiter)heldGrants.add(fresh)
+        if(row)row.appending=true
+        let keep=false
         try{
           const joined=await request(bound,'/runtime/plain-wait-append',{method:'POST',timeout:2600,signal,
             body:{nonce,lease,position,member:fresh.members[0]}})
-          return joined?.ok===true&&joined.id===mid&&joined.position===position&&stillCurrent()
-        }catch{return false}finally{fresh.close()}
+          const accepted=joined?.ok===true&&joined.id===mid&&joined.position===position&&stillCurrent()
+          keep=accepted&&sdkWaiter&&accepting
+          if(row&&accepted)row.last=packet
+          return accepted
+        }catch{return false}finally{
+          if(row)row.appending=false
+          if(!keep){heldGrants.delete(fresh);fresh.close()}
+        }
       }:null)
-      result=await initial
-    }catch{return null}finally{
+      result=await (interrupted?Promise.race([initial,interrupted.promise]):initial)
+    }catch{cancel();return null}finally{
       accepting=false
-      signal?.removeEventListener('abort',cancel)
+      signal?.removeEventListener('abort',onAbort)
+      for(const memberGrant of heldGrants)memberGrant.close()
+      heldGrants.clear()
       grant.close()
     }
-    if(result?.ok!==true||result.nonce!==nonce||!stillCurrent())return null
+    if(row?.offered||result?.ok!==true||result.nonce!==nonce||!stillCurrent())return null
     const memberIds=Array.isArray(result.memberIds)?result.memberIds:liveFollowups?null:launchIds
     if(!memberIds||memberIds.length<launchIds.length||memberIds.length>offered.length||memberIds.some((id,i)=>id!==offered[i]))return null
-    if(result.state==='stopped')return {stopped:true,current:stillCurrent,memberIds}
+    if(result.state==='stopped')return {stopped:true,stopPhase:result.stopPhase,current:stillCurrent,memberIds}
     if(result.state!=='ready'||typeof result.ticket!=='string'||!NONCE.test(result.ticket))return null
     let patch
     if(result.patch&&result.members===memberIds.length){
@@ -312,7 +386,48 @@ export function createAstrBotBridge(home,{fetcher=fetch,now=Date.now,read=null}=
     }
     return {patch,ticket:result.ticket,followups:result.followups,current:stillCurrent,afterModel,memberIds}
   }
-  async function plainRequest({packet,texts,current,signal,waitTicket,structured=false,transient=false,allowEntryResult=false}){
+  // Called only after the host admits this text to its own original lane.
+  // The media waiter receives an observation; it never takes over that lane.
+  async function offerMediaWaitText({packet,current}){
+    if(!packet||typeof current!=='function')return false
+    const key=actorKey(packet),row=mixedWindows.get(key)
+    if(!row||row.offered)return false
+    const valid=()=>{
+      try{return mixedWindows.get(key)===row&&row.current()===true&&current()===true}catch{return false}
+    }
+    if(!valid())return false
+    const grant=nativeLink.openMixedWaitGrant(row.bound.instance,packet,row.packet,row.window,valid)
+    if(!grant)return false
+    row.offered=true
+    try{
+      const r=await request(row.bound,'/runtime/media-wait-text',{method:'POST',timeout:1000,
+        body:{native:grant.native,anchor:grant.anchor,window:row.window}})
+      return r?.ok===true&&r.state==='followed'&&binding()?.instance===row.bound.instance
+    }catch{return false}
+    finally{grant.close()}
+  }
+
+  // This path doesn't append to the text batch, replace its result or send.
+  async function offerTextWaitAttachment({packet,current}){
+    if(!isAttachment(packet)||typeof current!=='function')return false
+    const key=actorKey(packet),row=textWaits.get(key)
+    if(!row||row.offered||row.appending||(row.boundary&&row.boundary!==packet))return false
+    const valid=()=>{
+      try{return textWaits.get(key)===row&&row.current()===true&&current()===true}catch{return false}
+    }
+    if(!valid())return false
+    const grant=nativeLink.openMixedWaitGrant(row.bound.instance,packet,row.first,row.nonce,valid,{attachment:true,last:row.last})
+    if(!grant)return false
+    row.offered=true
+    try{
+      const r=await request(row.bound,'/runtime/plain-wait-attachment',{method:'POST',timeout:2350,
+        body:{native:grant.native,anchor:grant.anchor,nonce:row.nonce}})
+      return r?.ok===true&&r.state==='followed'&&binding()?.instance===row.bound.instance
+    }catch{return false}
+    finally{grant.close()}
+  }
+
+  async function plainRequest({packet,texts,current,signal,waitTicket,structured=false,transient=false,allowEntryResult=false,conversationView,replyToolCurrent,mediaWaitCurrent}){
     if(!nativeLink||current()!==true||signal?.aborted||!Array.isArray(texts)||!texts.length||texts.length>8||
       (structured?texts.length!==1||typeof texts[0]!=='string'||texts[0].includes('\0'):texts.some(t=>!literal(t))))return null
     const prompt=texts.join('\n')
@@ -324,34 +439,97 @@ export function createAstrBotBridge(home,{fetcher=fetch,now=Date.now,read=null}=
       structured&&state.nativeRuntime.plainRequest.structuredReplyProtocol!=='napatri-native-rich-reply-v1')return null
     const grant=structured?nativeLink.openReplyMediaGrant(bound.instance,packet,()=>!signal?.aborted&&current()===true):null
     if(structured&&!grant)return null
-    const native=grant?.native??source,nonce=randomBytes(16).toString('hex')
+    let native=grant?.native??source
+    const nonce=randomBytes(16).toString('hex')
+    let mixed=null,mixedKey=null
+    if(structured&&!transient&&typeof mediaWaitCurrent==='function'&&mixedWindows.size<16&&
+       state.nativeRuntime.plainRequest.mixedMediaFollowProtocol==='napatri-media-wait-text-v1'){
+      mixedKey=actorKey(packet)
+      if(!mixedWindows.has(mixedKey)){
+        const window=randomBytes(16).toString('hex')
+        mixed={bound,packet,window,offered:false,current:()=>!signal?.aborted&&binding()?.instance===bound.instance&&mediaWaitCurrent()===true}
+        native={...native,mixedWindow:window}
+        mixedWindows.set(mixedKey,mixed)
+      }
+    }
     const directAllowed=allowEntryResult===true&&texts.length===1&&!structured&&
       state.nativeRuntime.plainRequest.entryResultProtocol==='napatri-sdk-entry-result-v1'
+    const cv=state.nativeRuntime.conversationView
+    const conversationGrant=!structured&&conversationView&&cv?.protocol===CONVERSATION_VIEW_PROTOCOL&&
+      (packet.message_type==='private'||cv.groupSameParticipant===true)
+      ? nativeLink.openConversationGrant(bound.instance,packet,conversationView,()=>!signal?.aborted&&current()===true,cv.groupSameParticipant!==true) : null
+    const toolGrant=!structured&&typeof replyToolCurrent==='function'&&
+      state.nativeRuntime.plainRequest.registeredReplyTools?.protocol==='napatri-sdk-reply-tools-v1'
+      ? nativeLink.openPlainToolGrant(bound.instance,packet,()=>!signal?.aborted&&current()===true&&replyToolCurrent()===true) : null
     let reply
-    try{reply=await request(bound,'/runtime/plain-request',{method:'POST',timeout:structured?4000:3000,signal,
+    try{reply=await request(bound,'/runtime/plain-request',{method:'POST',timeout:structured?4000:toolGrant?3400:3000,signal,
       body:{kind:packet.message_type,native,prompt,nonce,...(structured?{transient:transient===true}:{}),
-        ...(directAllowed?{allowEntryResult:true}:{}),
+        ...(directAllowed?{allowEntryResult:true}:{}), ...(conversationGrant?{conversationView:conversationGrant.payload}:{}), ...(toolGrant?{replyTools:toolGrant.scope}:{}),
         ...(typeof waitTicket==='string'&&NONCE.test(waitTicket)?{waitTicket}:{})}}).catch(()=>null)}
-    finally{grant?.close()}
+    finally{
+      if(mixed&&mixedWindows.get(mixedKey)===mixed)mixedWindows.delete(mixedKey)
+      grant?.close();conversationGrant?.close()
+    }
     const stillCurrent=()=>current()===true&&binding()?.instance===bound.instance&&nativeLink.nativeEvent(bound.instance,packet,{structured})?.lease===native.lease
-    if(reply?.nonce!==nonce||reply.ok!==true||signal?.aborted||!stillCurrent())return null
-    if(reply.state==='stopped')return {stopped:true,current:stillCurrent}
+    const abandon=()=>{toolGrant?.close();return null}
+    if(reply?.nonce!==nonce||reply.ok!==true||signal?.aborted||!stillCurrent())return abandon()
+    if(reply.state==='stopped'){abandon();return {stopped:true,stopPhase:reply.stopPhase,current:stillCurrent}}
     const directPlan=directAllowed&&reply.state==='entry_result'?planDecoratedResult(reply.batches,packet,{allowPlain:true}):null
     const patch=reply.state==='additions'&&reply.patch&&typeof reply.patch==='object'?reply.patch:null
-    if(!directPlan&&!patch&&reply.state!=='unchanged')return null
+    if(!directPlan&&!patch&&reply.state!=='unchanged')return abandon()
     const ticket=typeof reply.deliveryTicket==='string'&&NONCE.test(reply.deliveryTicket)?reply.deliveryTicket:''
-    if(!patch&&!ticket&&!directPlan)return null
+    const toolTicket=toolGrant&&typeof reply.toolTicket==='string'&&NONCE.test(reply.toolTicket)?reply.toolTicket:''
+    const tools=toolTicket?verifiedReplyToolset(reply.tools):null
+    const ticketBody={ticket:toolTicket,lease:native.lease,anchor:String(native.packet.message_id)}
+    let toolClosed=false,toolStarted=false,toolFinished=false
+    const closeTools=()=>{
+      if(toolClosed)return
+      toolClosed=true;toolGrant?.close()
+      if(toolTicket&&!toolFinished)void request(bound,'/runtime/plain-tool-cancel',{method:'POST',timeout:1800,body:ticketBody}).catch(()=>{})
+    }
+    if(!tools)closeTools()
+    if(!patch&&!ticket&&!directPlan&&!tools)return null
+    const invokeTool=tools?async(call,active,allowStructured)=>{
+      if(toolClosed||toolStarted||active?.aborted||!stillCurrent()||replyToolCurrent()!==true)return null
+      toolStarted=true
+      const data=await request(bound,'/runtime/plain-tool',{method:'POST',timeout:5500,signal:active,
+        body:{...ticketBody,call:{id:call.id,name:call.function.name,arguments:call.function.arguments},allowStructured}}).catch(()=>null)
+      if(data?.ok!==true||data.id!==call.id||active?.aborted||!stillCurrent()||replyToolCurrent()!==true)return null
+      toolFinished=true
+      if(data.state==='stopped')return {stopped:true}
+      if(data.state==='text'&&literal(data.content)&&Buffer.byteLength(data.content,'utf8')<=4096){
+        const proof=typeof data.continuationProof==='string'&&NONCE.test(data.continuationProof)&&
+          state.nativeRuntime.plainRequest.registeredReplyTools?.terminalProtocol==='napatri-sdk-confirmed-tool-terminal-v1'
+          ? data.continuationProof : null
+        return {content:data.content,...(proof&&settle?{confirmModel:result=>settle(result,false,proof)}:{})}
+      }
+      if(data.state==='result'&&allowStructured){
+        const plan=planDecoratedResult(data.batches,packet,{allowPlain:true})
+        if(!plan)return null
+        let written=false
+        const confirm=typeof data.deliveryTicket==='string'&&NONCE.test(data.deliveryTicket)?async({receipts})=>{
+          if(written||!stillCurrent())return
+          written=true
+          await request(bound,'/runtime/plain-delivered',{method:'POST',timeout:4500,body:{...ticketBody,
+            ticket:data.deliveryTicket,modelText:null,receipts}}).catch(()=>null)
+        }:undefined
+        return {plan,confirm}
+      }
+      return null
+    }:undefined
     let attempted=false
-    const confirmDelivered=ticket&&reply.delivery!==false?async({modelText,receipts})=>{
+    const settle=ticket&&reply.delivery!==false?async({modelText,receipts},sendOnly=false,toolProof=null)=>{
       if(attempted||!stillCurrent())return
       attempted=true
-      // Only consumes the ticket on the same private host/session. No retry
-      // on an ambiguous RPC and no action that can send another QQ message.
+      // Same private receipt ticket, no re-send or replacement model call.
       await request(bound,'/runtime/plain-delivered',{method:'POST',timeout:4500,body:{
         ticket,lease:native.lease,anchor:String(native.packet.message_id),modelText,receipts,
+        ...(sendOnly?{sendOnly:true}:toolProof?{toolProof}:{}),
       }}).catch(()=>null)
     }:undefined
-    if(directPlan)return {entryResult:directPlan,current:stillCurrent,confirmDelivered}
+    const confirmDelivered=settle?data=>settle(data):undefined
+    const confirmSent=settle&&reply.sendOnly===true&&!structured?({receipts})=>settle({modelText:null,receipts},true):undefined
+    if(directPlan){closeTools();return {entryResult:directPlan,current:stillCurrent,confirmDelivered}}
     let decorating=false
     const decorateResult=ticket&&reply.decorate===true?async(modelText,active,{allowStructured=false}={})=>{
       if(decorating||active?.aborted||!stillCurrent())return null
@@ -379,7 +557,8 @@ export function createAstrBotBridge(home,{fetcher=fetch,now=Date.now,read=null}=
       if(data.state==='stopped')return {stopped:true}
       return data.state==='changed'&&literal(data.text)&&Buffer.byteLength(data.text,'utf8')<=16000?{text:data.text}:null
     }:undefined
-    return {patch,current:stillCurrent,confirmDelivered,decorateResult,observeResponse,independentResponse:!!observeResponse}
+    return {patch,current:stillCurrent,confirmDelivered,confirmSent,decorateResult,observeResponse,independentResponse:!!observeResponse,
+      ...(tools?{registeredTools:{tools,invoke:invokeTool,close:closeTools}}:{})}
   }
   async function start(resume=false,indexUrl=''){
     const script=join(home,'..','tools','astrbot-compat','bootstrap.py')
@@ -451,14 +630,36 @@ export function createAstrBotBridge(home,{fetcher=fetch,now=Date.now,read=null}=
         if(result.ok===true){starting=null;known=null}
         return result
       }
-      if(['install','enable','config'].includes(action)){
-        const result=await request(bound,'/manage/'+action,{method:'POST',body,timeout:action==='install'?180_000:30_000})
+      if(action==='restart-retry'){
+        // 2026-12-08：同进程重试仍失败时，重启组件让插件重新导入。宿主退出可能要几秒，
+        // 所以先等它真退，再反复尝试拉起，直到 status 回到 ready 或超时。
+        await request(bound,'/stop',{method:'POST',body:{}}).catch(()=>null)
+        starting=null; known=null
+        for(let i=0;i<40;i++){
+          await new Promise(r=>setTimeout(r,500))
+          const st=await status()
+          if(st.ok!==true) break
+        }
+        const deadline=Date.now()+45_000
+        let last={ok:false}
+        while(Date.now()<deadline){
+          const st=await status()
+          if(st.ok===true) return {...st,msg:'组件已重启，插件已重新加载。'}
+          if(!starting?.child){
+            try{ last=await start(false, typeof body?.indexUrl==='string'?body.indexUrl:'') }catch{}
+          }
+          await new Promise(r=>setTimeout(r,1200))
+        }
+        return {ok:false,msg:(last&&last.msg)||'组件没有在限定时间内恢复正常；请点「停止组件」，等 10 秒后再启动。'}
+      }
+      if(['install','enable','config','retry-failed'].includes(action)){
+        const result=await request(bound,'/manage/'+action,{method:'POST',body,timeout:action==='install'?180_000:60_000})
         known=null
         return result
       }
       return {ok:false,msg:'未知的插件操作。'}
     } catch { return {ok:false,state:'unconfirmed',msg:'尚未确认插件组件结果。先刷新状态，不要重复提交。'} }
   }
-  return {run,plainWait,plainRequest,consoleRoute,pageRequest,resume:()=>start(true),
+  return {run,plainWait,plainRequest,offerMediaWaitText,offerTextWaitAttachment,consoleRoute,pageRequest,resume:()=>start(true),
     connectRuntime:options=>(nativeLink??=createNativeRuntimeLink({binding,identity,...options}))}
 }

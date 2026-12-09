@@ -1,12 +1,14 @@
 // The normal OneBot read contract. No outbound, network, local file or
 // generic action proxy lives here. Only an already-bound runtime may use it.
 import { OBSERVED_MEDIA_ACTION, QQ_AUDIO_FORMATS, mediaWitnesses, projectMessageSegment, qqAttachmentUrl } from './portable-astrbot-inbound.mjs'
+import { commandSingleForwardAction, groupFolderFields, nativeFileUploadProof } from './portable-astrbot-send.mjs'
 
 const QQ=/^[1-9][0-9]{4,19}$/u, MESSAGE=/^-?[1-9][0-9]{0,19}$/u
 export const SCOPED_READ_PROTOCOL='napatri-onebot-reads-v1'
 export const ASSET_READS=new Set(['get_image','get_record','get_file','get_group_file_url','get_private_file_url','get_forward_msg'])
+export const GROUP_FILE_READS=new Set(['get_group_file_system_info','get_group_root_files','get_group_files_by_folder'])
 export const SCOPED_READS=new Set(['get_group_list','get_friend_list','get_group_info','get_group_member_info','get_group_member_list',
-  'get_msg','get_group_msg_history','get_friend_msg_history',...ASSET_READS])
+  'get_msg','get_group_msg_history','get_friend_msg_history',...ASSET_READS,...GROUP_FILE_READS])
 const object=x=>x!==null&&typeof x==='object'&&!Array.isArray(x)
 const id=(value,re=QQ)=>typeof value==='string'||Number.isSafeInteger(value)?(re.test(String(value))?String(value):''):''
 const numeric=value=>Number.isSafeInteger(Number(value))?Number(value):value
@@ -75,6 +77,22 @@ function planAsset(action,args,caller,witnesses,now){
     ...(url?{params:{file_id:media.file_id,...(isGroup?{group_id:proof.group}:{})}}:{})})
 }
 
+function planGroupFiles(base,args){
+  const group=id(args.group_id),action=base.action,child=action==='get_group_files_by_folder',stats=action==='get_group_file_system_info'
+  const paging=stats?[]:['file_count','start_index']
+  if(!group||!only(args,['group_id',...paging,...(child?['folder','folder_id']:[])])||
+    args.file_count!==undefined&&!integer(args.file_count,1,2000)||
+    args.start_index!==undefined&&!integer(args.start_index,0,1_000_000))return null
+  const selector=child?groupFolderFields(args):{}, requested=selector?.folder??selector?.folder_id
+  if(!selector||child&&!requested&&args.folder!=='/'&&args.folder_id!=='/')return null
+  const params={group_id:numeric(group),...(stats?{}:fields(args,paging))}
+  if(child){
+    if(requested)Object.assign(params,selector)
+    else params[args.folder==='/'?'folder':'folder_id']='/'
+  }
+  return Object.freeze({...base,kind:'group-files',group,folder:requested??'',params:Object.freeze(params)})
+}
+
 export function planScopedRead(action,args,caller,witnesses,now=Date.now()){
   if((!SCOPED_READS.has(action)&&action!==OBSERVED_MEDIA_ACTION)||!object(args)||!caller||caller.expires<=now)return null
   const base={action,account:caller.account}
@@ -83,6 +101,7 @@ export function planScopedRead(action,args,caller,witnesses,now=Date.now()){
     return Object.freeze({...base,kind:'media',group:caller.group,peer:caller.peer,proof:caller,media:caller.media[args.index]})
   }
   if(ASSET_READS.has(action))return planAsset(action,args,caller,witnesses,now)
+  if(GROUP_FILE_READS.has(action))return planGroupFiles(base,args)
   if(action==='get_group_list'||action==='get_friend_list')return only(args,[])?Object.freeze({...base,kind:'roster',params:{}}):null
   if(action==='get_msg'){
     const mid=id(args.message_id,MESSAGE)
@@ -111,6 +130,24 @@ export function planScopedRead(action,args,caller,witnesses,now=Date.now()){
     (args.no_cache!==undefined&&typeof args.no_cache!=='boolean'))return null
   const params={group_id:numeric(group),...(member?{user_id:numeric(user)}:{}),...(args.no_cache===undefined?{}:{no_cache:args.no_cache})}
   return Object.freeze({...base,group,user,kind:action==='get_group_info'?'group':member?'member':'members',params})
+}
+
+// A dedicated extension never accepts an arbitrary ID, content or second
+// destination. Reuse the observed get_msg witness and the original read ACL.
+export function planScopedSingleForward(action,args,source,caller,witnesses,now=Date.now()){
+  if(!commandSingleForwardAction(action)||!object(args)||!source||caller?.canRetain!==true)return null
+  const groupAction=action==='forward_group_single_msg', key=groupAction?'group_id':'user_id'
+  const kind=groupAction?'group':'private',group=groupAction?id(source.group_id):'',actor=id(source.user_id),account=id(source.self_id)
+  const peer=groupAction?'':actor,command=id(source.message_id,MESSAGE),forwarded=id(args.message_id,MESSAGE)
+  if(source.message_type!==kind||!account||!actor||actor===account||!command||!forwarded||!only(args,[key,'message_id'])||
+    !id(args[key])||id(args[key])!==(groupAction?group:peer)||caller.kind!==kind||caller.account!==account||caller.actor!==actor||
+    caller.message!==command||caller.group!==group||caller.peer!==peer)return null
+  const read=planScopedRead('get_msg',{message_id:forwarded},caller,witnesses,now), proof=read?.proof
+  if(!proof||read.group!==group||read.peer!==peer||proof.kind!==kind||!integer(proof.order,1,Number.MAX_SAFE_INTEGER)||
+     !integer(caller.order,proof.order,Number.MAX_SAFE_INTEGER)||!integer(proof.time*1000,now-120000,now+4000)||
+     !integer(caller.time,proof.time,Number.MAX_SAFE_INTEGER))return null
+  return Object.freeze({action,kind,group,peer,account,actor,command,forwarded,caller,read,
+    params:Object.freeze({[key]:numeric(groupAction?group:peer),message_id:numeric(forwarded)})})
 }
 
 function readSegment(part){
@@ -155,8 +192,8 @@ function forwardContents(rows,budget,depth=0){
   return result
 }
 
-function messageRow(row,plan,{history=false}={}){
-  if(!object(row)||!Array.isArray(row.message)||!row.message.length||row.message.length>128)return null
+function messageIdentity(row,plan,history){
+  if(!object(row))return null
   const actor=id(row.user_id??row.sender?.user_id), message=id(row.message_id,MESSAGE)
   if(!actor||!message||(row.self_id!=null&&id(row.self_id)!==plan.account)||
     (row.sender?.user_id!=null&&id(row.sender.user_id)!==actor))return null
@@ -167,13 +204,78 @@ function messageRow(row,plan,{history=false}={}){
   }else if(row.group_id!=null||(actor!==plan.account&&actor!==plan.peer)||
     (row.target_id!=null&&id(row.target_id)!==(actor===plan.account?plan.peer:plan.account)))return null
   if(plan.proof&&(message!==plan.proof.message||actor!==plan.proof.actor||(plan.proof.time&&row.time!==plan.proof.time)))return null
+  return {actor,id:message,group:plan.group||'',peer:plan.peer||''}
+}
+
+export function matchesSingleForwardSource(plan,value){
+  // Identity suffices for asking the original gateway to forward by ID. Do
+  // not parse, copy or reject message parts just because we cannot render them.
+  return !!(commandSingleForwardAction(plan?.action)&&plan.read?.proof&&messageIdentity(value,plan.read,false))
+}
+
+function messageRow(row,plan,{history=false}={}){
+  const identity=messageIdentity(row,plan,history)
+  if(!identity||!Array.isArray(row.message)||!row.message.length||row.message.length>128)return null
   const messageParts=row.message.map(readSegment)
   if(messageParts.some(part=>!part))return null
   const raw=messageParts.every(part=>['text','at'].includes(part.type))?fields(row,['raw_message']):{}
   const data={...fields(row,['message_id','real_id','message_seq','message_type','sub_type','time','self_id','user_id','group_id','target_id','font']),...raw,
     sender:fields(row.sender,['user_id','nickname','card','sex','age','area','level','role','title']),message:messageParts}
   if(Buffer.byteLength(JSON.stringify(data),'utf8')>256*1024)return null
-  return {actor,id:message,group:plan.group||'',peer:plan.peer||'',data}
+  return {...identity,data}
+}
+
+const counts=(row,keys)=>Object.fromEntries(keys.flatMap(key=>{
+  const value=row[key]
+  return integer(value,0,Number.MAX_SAFE_INTEGER)||typeof value==='string'&&/^\d{1,20}$/u.test(value)?[[key,value]]:[]
+}))
+const names=(row,keys)=>Object.fromEntries(keys.flatMap(key=>{
+  const value=row[key]
+  return typeof value==='string'&&value.length<=512&&!/[\u0000-\u001f\u007f]/u.test(value)?[[key,value]]:[]
+}))
+const matchedGroup=(value,group)=>value.group_id==null||id(value.group_id)===group
+
+function groupFileRow(row, group, folder){
+  if(!object(row)||!matchedGroup(row,group))return null
+  const shared=row.group_id==null?{}:{group_id:row.group_id}
+  if(folder){
+    const folder_id=row.folder_id??row.folderId
+    const selector=groupFolderFields({folder_id})
+    if(!selector||!selector.folder_id&&folder_id!=='/'||row.folderId!=null&&row.folderId!==folder_id)return null
+    return {...shared,folder_id,...names(row,['folder_name','creator_name']),
+      ...counts(row,['creator','create_time','total_file_count']),
+      ...(groupFolderFields({folder_id:row.parent_id})?.folder_id||row.parent_id==='/'?{parent_id:row.parent_id}:{})}
+  }
+  const proof=nativeFileUploadProof(row)
+  if(!proof)return null
+  return {...shared,...proof,...names(row,['file_name','uploader_name']),
+    ...counts(row,['busid','uploader','file_size','size','upload_time','modify_time','dead_time','download_times'])}
+}
+
+function groupFileMetadata(plan,value){
+  if(!object(value)||!matchedGroup(value,plan.group))return null
+  const base=value.group_id==null?{}:{group_id:value.group_id}
+  if(plan.action==='get_group_file_system_info'){
+    const summary=counts(value,['file_count','limit_count','used_space','total_space'])
+    return Object.keys(summary).length?{...base,...summary}:null
+  }
+  if(value.folder_id!=null||value.folder!=null){
+    const selector=groupFolderFields(value)
+    if(!selector||(selector.folder??selector.folder_id??'')!==plan.folder)return null
+    Object.assign(base,fields(value,['folder_id','folder']))
+  }
+  const files=value.files??value.file_list, folders=value.folders??value.folder_list
+  if(files==null&&folders==null)return null
+  for(const [key,raw,isFolder] of [['files',files,false],['folders',folders,true]]){
+    if(raw==null)continue
+    if(!Array.isArray(raw)||raw.length>5000)return null
+    const rows=raw.map(row=>groupFileRow(row,plan.group,isFolder))
+    if(rows.some(row=>!row))return null
+    base[key]=rows
+  }
+  if(typeof value.is_end==='boolean')base.is_end=value.is_end
+  Object.assign(base,counts(value,['next_index']))
+  return Buffer.byteLength(JSON.stringify(base),'utf8')<=1500*1024?base:null
 }
 
 // Policies use NapAtri's current original scope and per-author data grants.
@@ -185,6 +287,7 @@ export function projectScopedRead(plan,value,{groupAllowed,peerAllowed,recordAll
       value.filter(row=>{const peer=id(row?.user_id);return peer&&peerAllowed(peer)}).map(row=>fields(row,friends))
   }
   if(plan.group&&!groupAllowed(plan.group)||plan.peer&&!peerAllowed(plan.peer))return null
+  if(plan.kind==='group-files')return groupFileMetadata(plan,value)
   if(plan.kind==='group')return object(value)&&id(value.group_id)===plan.group?fields(value,groups):null
   if(plan.kind==='member')return object(value)&&id(value.group_id)===plan.group&&id(value.user_id)===plan.user?fields(value,members):null
   if(plan.kind==='members'){

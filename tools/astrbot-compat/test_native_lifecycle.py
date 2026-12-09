@@ -30,13 +30,27 @@ class ReadyHookDispatchTests(unittest.IsolatedAsyncioTestCase):
         self.live = (socket, lease)
         return self.dispatch.attach(socket, lease)
 
+    async def test_host_starts_without_a_verified_gateway_and_only_once(self):
+        self.add_hook("platform", "platform")
+        self.add_hook("startup", "startup")
+        starting = self.dispatch.start_host(grace=0)
+        self.assertIs(self.dispatch.start_host(grace=0), starting)
+        await starting
+        self.assertEqual(self.trace, ["startup"])
+        self.assertEqual(self.dispatch.status()["startupState"], "settled")
+        self.assertEqual(self.dispatch.status()["state"], "unbound")
+        await self.attach("late-connect")
+        self.assertIs(self.dispatch.start_host(), starting)
+        self.assertEqual(self.trace, ["startup", "platform"])
+
     async def test_platform_precedes_startup_and_only_platform_repeats_after_rebind(self):
         self.add_hook("platform", "platform")
         self.add_hook("startup", "startup")
         self.assertIsNone(self.dispatch.attach(self.socket, "unverified"))
+        startup = self.dispatch.start_host(grace=1)
         task = self.attach("first")
         self.assertIs(self.dispatch.attach(self.socket, "first"), task)
-        await task
+        await asyncio.gather(task, startup)
         self.assertEqual(self.trace, ["platform", "startup"])
         self.assertIs(self.dispatch.attach(self.socket, "first"), task)
         peer = object()
@@ -59,6 +73,7 @@ class ReadyHookDispatchTests(unittest.IsolatedAsyncioTestCase):
 
         self.add_hook("platform", "waiting", waiting)
         self.add_hook("startup", "startup")
+        startup = self.dispatch.start_host(grace=1)
         old = self.attach("first")
         await began.wait()
         self.live = None
@@ -69,29 +84,51 @@ class ReadyHookDispatchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.dispatch.status()["state"], "unbound")
         self.assertEqual(self.dispatch.status()["hooks"]["platform"]["interrupted"], 1)
         finish.set()
-        await self.attach("second")
+        await asyncio.gather(self.attach("second"), startup)
         self.assertEqual(self.trace, ["waiting", "waiting", "startup"])
 
-    async def test_an_interrupted_startup_is_not_run_a_second_time_after_reconnect(self):
+    async def test_host_startup_does_not_get_cancelled_or_replayed_on_platform_reconnect(self):
         began = asyncio.Event()
+        finish = asyncio.Event()
 
         async def starting():
             began.set()
-            await asyncio.Event().wait()
+            await finish.wait()
 
         self.add_hook("platform", "platform")
-        self.add_hook("startup", "partial", starting)
-        self.add_hook("startup", "not-yet-started")
-        old = self.attach("first")
+        self.add_hook("startup", "starting", starting)
+        self.add_hook("startup", "sibling")
+        startup = self.dispatch.start_host(grace=1)
+        await self.attach("first")
         await began.wait()
         self.live = None
         self.dispatch.detach(self.socket)
-        with self.assertRaises(asyncio.CancelledError):
-            await old
+        self.assertFalse(startup.done())
+        self.assertEqual(self.dispatch.status()["state"], "unbound")
+        self.assertEqual(self.dispatch.status()["startupState"], "notifying")
+        finish.set()
+        await startup
         await self.attach("second")
-        self.assertEqual(self.trace, ["platform", "partial", "platform", "not-yet-started"])
+        self.assertEqual(self.trace, ["platform", "starting", "sibling", "platform"])
         state = self.dispatch.status()["hooks"]["startup"]
-        self.assertEqual((state["started"], state["completed"], state["interrupted"]), (2, 1, 1))
+        self.assertEqual((state["started"], state["completed"], state["interrupted"]), (2, 2, 0))
+
+    async def test_host_close_cancels_a_running_startup_without_starting_other_hooks(self):
+        began = asyncio.Event()
+
+        async def waiting():
+            began.set()
+            await asyncio.Event().wait()
+
+        self.add_hook("startup", "startup", waiting)
+        self.add_hook("startup", "never-run")
+        startup = self.dispatch.start_host(grace=0)
+        await began.wait()
+        await self.dispatch.close()
+        self.assertTrue(startup.cancelled())
+        self.assertEqual(self.trace, ["startup"])
+        self.assertIsNone(self.dispatch.start_host(grace=0))
+        self.assertEqual(self.dispatch.status()["hooks"]["startup"]["interrupted"], 1)
 
     async def test_failure_does_not_starve_next_callback_or_fake_completion(self):
         async def fail():
@@ -100,7 +137,8 @@ class ReadyHookDispatchTests(unittest.IsolatedAsyncioTestCase):
         self.add_hook("platform", "failed", fail)
         self.add_hook("platform", "sibling")
         self.add_hook("startup", "startup")
-        await self.attach("ready")
+        startup = self.dispatch.start_host(grace=1)
+        await asyncio.gather(self.attach("ready"), startup)
         state = self.dispatch.status()
         self.assertEqual(state["hooks"]["platform"]["failed"], 1)
         self.assertEqual(state["hooks"]["platform"]["completed"], 1)

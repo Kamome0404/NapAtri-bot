@@ -173,7 +173,7 @@ export async function sendRuntimeDraft({ lane, turn, permit, draft, parts, autho
 
 /** One existing owner/account only. No new store, worker, or delivery transport. */
 export function createLegacyLink({ policy, stillInbound, stillDelivered, readSource, readFieldHead, recoverRecent, readRecentEvent, prepare, formatParts,
-  authorize, claimInputs, dispatch, dispatchContact, dispatchStructured, scopeSourcesCurrent, confirmed, onDelivery, notify, archiveDependencies, retainCrossConversation, chooseAngle, readVisual, preparePluginWait, preparePluginRequest,
+  authorize, claimInputs, dispatch, dispatchContact, dispatchStructured, scopeSourcesCurrent, confirmed, onDelivery, notify, archiveDependencies, retainCrossConversation, chooseAngle, readVisual, preparePluginWait, preparePluginRequest, onAdmittedText,
   clock = () => performance.now(), time = Date.now, setTimer = setTimeout, clearTimer = clearTimeout } = {}) {
   const frames = new WeakMap()
   let state = null
@@ -263,11 +263,11 @@ export function createLegacyLink({ policy, stillInbound, stillDelivered, readSou
 
   const contactMode = s => s.policy.mode === 'preview' && s.policy.contact === true && typeof dispatchContact === 'function'
   const waitEligible = row => !!row?.admitted && !row.callOnly && !row.replyIds.length && !/^[\/#]/u.test(row.text.trim())
-  function refreshWait(s) {
+  function refreshWait(s, packet) {
     if (!s.waitWindow) return
-    const prefix = s.lane.readPrefix().entries
-    s.waitWindow.refresh(prefix.filter(row=>row.disposition==='chat').map(row=>s.pending.get(row.eventId)),
-      prefix.some(row=>row.disposition==='barrier'||row.disposition==='cut'))
+    const prefix = s.lane.readPrefix().entries, boundary = prefix.find(row=>row.disposition==='barrier'||row.disposition==='cut')
+    s.waitWindow.refresh(prefix.filter(row=>row.disposition==='chat').map(row=>s.pending.get(row.eventId)),!!boundary,
+      boundary?.disposition==='barrier'&&boundary.eventId===String(packet?.message_id)?packet:undefined)
   }
   function observe(packet) {
     const next = settings()
@@ -316,16 +316,19 @@ export function createLegacyLink({ policy, stillInbound, stillDelivered, readSou
         sync(stillInbound, packet, s.policy, row.proof) !== true) return false
     row.target = target
     row.admitted = row.classified = s.lane.classify(row.ticket, 'chat', Buffer.byteLength(row.text))
+    const accepted = row.admitted && (s.policy.mode === 'owner-private' || contactMode(s))
+    if(accepted&&!row.callOnly)sync(onAdmittedText,packet,target,()=>state===s&&settings()?.key===s.key&&
+      s.pending.get(row.ticket.eventId)===row&&row.admitted&&sync(stillInbound,packet,s.policy,row.proof)===true)
     if (row.admitted) refreshWait(s)
     wake(s)
-    return row.admitted && (s.policy.mode === 'owner-private' || contactMode(s))
+    return accepted
   }
   function finishIngress(packet) {
     const binding = frames.get(packet)
     const row = binding?.row
     if (!row || row.classified || binding.state !== state) return
     row.classified = state.lane.classify(row.ticket, 'barrier')
-    refreshWait(binding.state)
+    refreshWait(binding.state,packet)
     wake(binding.state)
   }
 

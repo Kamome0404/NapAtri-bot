@@ -52,6 +52,57 @@ const GROUP_MENTION_CONTEXT = '\n【直接@是对话动作，不是原话或意�
 
 export const contextViewBelongs = (view, permit) => !!permit && viewState.get(view)?.permit === permit
 export const byteSize = value => Buffer.byteLength(JSON.stringify(value), 'utf8')
+
+// A short read-only SDK view, not the parent's model/system prompt. Only
+// complete in-memory plain turns already in this exact participant's view qualify.
+export function sdkConversationView(view, permit) {
+  const state = viewState.get(view), frame = permit?.frame
+  if (state?.permit !== permit || !permitCurrent(permit)) return null
+  const privateScope=frame.scope===`private:${frame.peer}`, group=privateScope?'':frame.scope.match(/^group:([1-9][0-9]{4,19})$/u)?.[1]
+  if (!privateScope && !group) return null
+  const rows = [], proofs = []
+  const current = () => permitCurrent(permit) && proofs.every(ref => permit.verify(ref, frame) === true)
+  const hash = text => createHash('sha256').update(text, 'utf8').digest('hex')
+  const plain = text => typeof text === 'string' && !!text.trim() && !text.includes('\0')
+  const addPair = (inputs,replies,provenance) => {
+    const pair = [message('user', inputs.join('\n')), message('assistant', replies.join('\n'))]
+    if (rows.length === 12 || byteSize([...pair, ...rows]) > MAX_RECENT_BYTES) return false
+    rows.unshift(...pair); proofs.push(...provenance)
+    return true
+  }
+  if (privateScope) {
+    for (const { row, partial, provenance } of [...(state.near ?? [])].reverse()) {
+      if (partial || row.delivery !== 'complete' || !Array.isArray(row.plainSources) || !row.plainSources.length ||
+          !provenance.every(ref => ref.source === RUNTIME_RECEIPT_SOURCE && permit.verify(ref, frame) === true)) continue
+      let inputs
+      try { inputs = JSON.parse(row.userText)?.当轮发言按到达顺序 } catch { continue }
+      const replies = row.replyTexts
+      const proved = (ids, parts, direction) => Array.isArray(parts) && ids.length === parts.length && parts.every((text, i) =>
+        plain(text) && provenance.some(ref => ref.id === `qq:${ids[i]}:${direction}` && ref.digest === hash(text)))
+      if (!proved(row.inputIds, inputs, 'in') || !proved(row.replyIds, replies, 'out') || replies.join('\n') !== row.deliveredText) continue
+      if (!addPair(inputs,replies,provenance)) break
+    }
+  } else {
+    const candidates = []
+    for (const { value, refs } of state.groupNear ?? []) {
+      if (refs.length !== 1 || refs[0].source !== 'group-recent' || refs[0].digest !== hash(JSON.stringify(value)) ||
+          !permit.verify(refs[0], frame) || value.完整回复未确认 === true) continue
+      const { 对方原话: inputs, 亚托莉已实发: answer } = value
+      const replies = Array.isArray(answer) ? answer : [answer]
+      const original = row => plain(row?.原话) && row.摘录 !== true && QQ_INBOUND.test(row.消息ID) && !frame.eventIds.includes(row.消息ID)
+      if (!Array.isArray(inputs) || !inputs.length || !replies.length ||
+          !inputs.every(row => original(row) && row.说话人QQ === frame.peer) ||
+          !replies.every(row => original(row) && row.说话人QQ === frame.bot && row.回给QQ === frame.peer &&
+            row.引用消息ID === inputs.at(-1).消息ID)) continue
+      const at = Date.parse(replies.at(-1).发言时间)
+      if (!Number.isFinite(at)) continue
+      candidates.push({at,inputs:inputs.map(row=>row.原话),replies:replies.map(row=>row.原话),refs})
+    }
+    for (const item of candidates.sort((a,b)=>b.at-a.at)) if (!addPair(item.inputs,item.replies,item.refs)) break
+  }
+  const address = Object.freeze({account:frame.bot,actor:frame.peer,group})
+  return rows.length && current() ? Object.freeze({history:Object.freeze(rows),address,current}) : null
+}
 const inRange = (n, min, max) => Number.isSafeInteger(n) && n >= min && n <= max
 const message = (role, content) => Object.freeze({ role, content })
 
@@ -410,6 +461,7 @@ export function buildGroupContext({ permit, baseSystem, batch, materials = [], i
     inRange(Date.parse(value.发言时间), 1, frame.eventAt - 1))?.value
   const event = groupEvent ? Object.freeze({ text: groupEvent.原话, at: Date.parse(groupEvent.发言时间) }) : null
   const view = Object.freeze({ messages: Object.freeze([header, user()]), refs: Object.freeze([...refs.values()]) })
-  viewState.set(view, { permit, inputBytes, groupSpoken: Object.freeze(spoken), groupEvent: event })
+  const groupNear = used.filter(entry=>entry.sdkTextPair===true)
+  viewState.set(view, { permit, inputBytes, groupSpoken: Object.freeze(spoken), groupEvent: event, groupNear: Object.freeze(groupNear) })
   return { view, used }
 }

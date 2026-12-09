@@ -12,23 +12,30 @@ from pathlib import Path
 VERSION = '4.30.3'
 
 
-def short_temp():
-    """Keep pip's isolated build tree well below MAX_PATH.
+def temp_candidates(root):
+    """Where pip may keep its build tree, in priority order.
 
-    aiocqhttp/jieba are source builds. With a deep package folder, pip's
-    build-env under bot/data/... can exceed 260 characters and fail with
-    WinError 206 even though the package itself is fine.
+    Prefer the drive that holds this install so a fresh component never fills
+    the system drive; keep it short, because aiocqhttp/jieba are source builds
+    and a deep build-env under bot/data/... can exceed Windows' 260-char limit.
     """
     candidates = []
     override = (os.environ.get('NAPTRI_PIP_TEMP') or '').strip()
     if override:
         candidates.append(Path(override))
+    anchor = Path(root).anchor
+    if len(anchor) == 3 and anchor[1] == ':' and anchor[0].isalpha():
+        candidates.append(Path(anchor) / 'NapAtriTemp')
     drive = os.environ.get('SystemDrive') or 'C:'
     candidates.append(Path(drive + r'\NapAtriTemp'))
     local = os.environ.get('LOCALAPPDATA')
     if local:
         candidates.append(Path(local) / 'NapAtriTemp')
-    for candidate in candidates:
+    return candidates
+
+
+def short_temp(root):
+    for candidate in temp_candidates(root):
         try:
             candidate.mkdir(parents=True, exist_ok=True)
             return candidate
@@ -51,7 +58,7 @@ def main():
             '请把整个 NapAtri 文件夹移到短路径，例如 C:\\NapAtri，再点一次启动。' % len(str(root))
         )
     root.mkdir(parents=True, exist_ok=True)
-    pip_temp = short_temp()
+    pip_temp = short_temp(root)
     os.environ.update(TMP=str(pip_temp), TEMP=str(pip_temp), TMPDIR=str(pip_temp), PIP_DISABLE_PIP_VERSION_CHECK='1', PIP_NO_CACHE_DIR='1')
     python = root / 'python' / 'Scripts' / 'python.exe'
     with (root / 'bootstrap.lock').open('a+b') as lease:

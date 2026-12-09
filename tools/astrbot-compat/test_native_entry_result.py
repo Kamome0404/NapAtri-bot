@@ -9,7 +9,8 @@ from unittest.mock import AsyncMock, patch
 
 from astrbot.core.message.components import Plain
 from astrbot.core.message.message_event_result import MessageEventResult
-from plain_request_hooks import DONE, ENTRY, REQUEST, SENT, NativePlainRequestHooks
+from astrbot.core.provider.entities import ProviderRequest
+from plain_request_hooks import DONE, ENTRY, REQUEST, SENT, NativePlainRequestHooks, event_identity
 from test_native_model_response import RawEvent, response_request
 
 
@@ -22,6 +23,41 @@ class Event(RawEvent):
 
 
 class EntryResultTests(unittest.IsolatedAsyncioTestCase):
+    async def test_unused_model_projection_notifies_only_real_sdk_sent_phase(self):
+        event=Event('20301')
+        socket,lease=object(),'2'*32
+        onebot=SimpleNamespace(socket=socket,platform_is_ready=lambda s,l:s is socket and l==lease)
+        lane=NativePlainRequestHooks(SimpleNamespace(onebot=onebot))
+        lane.message_scope=lambda _event:nullcontext({})
+        lane.is_current=lambda *_:True
+        happened=[]
+        async def done(*_): self.fail('Do not manufacture a model-complete event for an unused request')
+        async def sent(e):
+            self.assertIsNone(e.get_extra('provider_request'))
+            happened.append((e.get_result().chain[0].text,e.get_extra('napatri_confirmed_receipts')[0]['id']))
+        owner=SimpleNamespace(name='unlisted_registered_sender',plugin_id='fixture/sent',star_cls=object())
+        slots={phase:[(SimpleNamespace(event_type=phase,handler=fn),owner)] for phase,fn in ((DONE,done),(SENT,sent))}
+        lane.handlers=lambda config=None,phase=REQUEST:slots.get(phase,[])
+        req=ProviderRequest(prompt='original',session_id=event.unified_msg_origin,model='configured',system_prompt='unused')
+        event.set_extra('provider_request',req)
+        phases={phase:lane.take_snapshot(rows) for phase,rows in slots.items()}
+        fields=lane.delivery_ticket(event,event_identity(event),req,socket,lease,phases)
+        ticket=fields['deliveryTicket'];self.addCleanup(lane.discard,ticket)
+        receipts=[{'id':'20931','text':'actual sent text','at':int(time.time()*1000)}]
+        data={'ticket':ticket,'lease':lease,'anchor':'20301','sendOnly':True,'modelText':None,'receipts':receipts}
+        with patch('plain_request_hooks.event_context',lambda _:nullcontext()):
+            self.assertEqual((await lane.delivered(response_request({**data,'lease':'other'}))).status,409)
+            self.assertEqual((await lane.delivered(response_request({**data,'receipts':[]}))).status,400)
+            self.assertEqual((await lane.delivered(response_request({**data,'modelText':'unused draft'}))).status,400)
+            self.assertEqual((await lane.delivered(response_request({**data,'sendOnly':'true'}))).status,400)
+            self.assertEqual(happened,[])
+            self.assertEqual((await lane.delivered(response_request(data))).status,200)
+            self.assertEqual((await lane.delivered(response_request(data))).status,409)
+        self.assertEqual(happened,[('actual sent text','20931')])
+        self.assertEqual((lane.deliveries,lane.send_only_deliveries,lane.direct_deliveries),(1,1,0))
+        self.assertEqual(dict(lane.done_by),{})
+        self.assertTrue(fields['sendOnly'])
+
     async def test_original_sdk_result_even_without_model_needs_real_typed_receipts(self):
         event=Event('20452')
         onebot=SimpleNamespace(socket=object(),platform_is_ready=lambda *_:True,plain_event=AsyncMock(return_value=event))
