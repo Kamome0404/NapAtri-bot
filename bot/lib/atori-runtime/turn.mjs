@@ -7,7 +7,7 @@ import { createContextValidity } from './context-validity.mjs'
 import { claimGeneration, issuePermit, permitCurrent, verifiedContextRef } from './permit.mjs'
 import { buildContext, contextViewBelongs, sdkConversationView } from './context-view.mjs'
 import { createBoundedEvidenceSource, createEvidenceTools, evidenceSchemas, schemasForEvidence } from './evidence-tools.mjs'
-import { assistantToolStep, completionUsage, hasToolProtocolText, isVerifiedReplyToolset, MAX_DRAFT_BYTES, MAX_OUTPUT_TOKENS } from './chat-completion.mjs'
+import { assistantToolStep, completionUsage, composeRuntimeToolset, hasToolProtocolText, isVerifiedReplyToolset, MAX_DRAFT_BYTES, MAX_OUTPUT_TOKENS } from './chat-completion.mjs'
 import { isDecoratedResult } from '../portable-astrbot-send.mjs'
 
 const MAX_CALLS = 3
@@ -18,7 +18,8 @@ const MAX_TOOL_BYTES = 4_096
 const TOOL_STATUSES = new Set(['ok', 'no_evidence', 'ambiguous', 'unavailable', 'revoked', 'timeout', 'cancelled',
   'budget_exhausted', 'invalid_arguments', 'unknown_tool', 'duplicate_query'])
 const PROVIDER_REASONS = new Set(['request_invalid', 'request_too_large', 'provider_cancelled', 'provider_rate_limited',
-  'provider_http', 'provider_response', 'provider_protocol', 'provider_mode', 'provider_not_final', 'provider_unavailable'])
+  'provider_http', 'provider_response', 'provider_protocol', 'provider_mode', 'provider_not_final', 'provider_unavailable',
+  'provider_tools_unsupported', 'provider_token_field_unsupported'])
 const PROTOCOL_DETAILS = new Set(['model_mismatch', 'choice_shape', 'message_role', 'legacy_function_call', 'provider_refusal',
   'unexpected_server_tool', 'tool_when_disabled', 'tool_count', 'tool_identity', 'tool_arguments_shape',
   'tool_content_shape', 'tool_reasoning_shape', 'tool_step_mismatch', 'tool_id_reused'])
@@ -176,17 +177,17 @@ export async function runTurn({ permit, view, complete, source, limits, fitsRequ
 
   const { frame } = permit
   const refs = new Map()
-  let invoke, toolset
+  let invoke, toolset, evidenceToolset
   const effectToolset = Array.isArray(effectTools) && effectTools.length && typeof effectInvoke === 'function' && maxCalls > 1
     ? Object.freeze([...effectTools]) : Object.freeze([])
   try {
     if (!addRefs(refs, view.refs, permit, MAX_REFS)) return end('cancelled', 'context_changed')
-    let evidenceToolset
     if (source != null && maxReads > 0 && maxCalls > 1) {
       evidenceToolset = schemasForEvidence(source)
       invoke = createEvidenceTools({ permit, source })
     }
-    toolset = Object.freeze([...(evidenceToolset || []), ...effectToolset])
+    toolset = composeRuntimeToolset(evidenceToolset, effectToolset)
+    if (!toolset) return end('unavailable', 'turn_not_wired')
   } catch { return end('unavailable', 'turn_not_wired') }
   if (!claimGeneration(permit)) return permitCurrent(permit)
     ? end('unavailable', 'generation_already_started') : end('cancelled', 'context_changed')
@@ -203,7 +204,7 @@ export async function runTurn({ permit, view, complete, source, limits, fitsRequ
   let active = base
   let extraTimeout = null
   let pluginRequest = null, pluginApplied = false, pluginObservedRequest = false
-  let nativeTools=null, nativeUsed=false, nativeReserved=false, nativeConfirm=null
+  let nativeTools=null, nativeUsed=false, nativeReserved=false, nativeConfirm=null, effectReserved=false
   const pluginLive = () => {
     try { return !!pluginRequest && pluginRequest.current?.() === true }
     catch { return false }
@@ -244,7 +245,7 @@ export async function runTurn({ permit, view, complete, source, limits, fitsRequ
     }
     return draft
   }
-  const checkingLater = toolset === evidenceSchemas.later
+  const checkingLater = evidenceToolset === evidenceSchemas.later
   const unconfirmedLine = () => checkingLater
     ? toolStatus !== 'no_evidence' ? '这会儿没法核对后续，我先不猜'
       : toolName === 'timeline_later' ? '我没找到能确认的后续' : '我没找到对应的旧记录，后续还不能确认'
@@ -302,8 +303,9 @@ export async function runTurn({ permit, view, complete, source, limits, fitsRequ
       let allowTool = nativeTools ? calls===0 : !closing && calls + 1 < maxCalls && (evidenceReady || effectReady)
       const requestFor = () => {
         const schemas = nativeTools?.tools ?? toolset
+        const hasToolHistory = messages.length > baseLength
         return Object.freeze({ messages: Object.freeze([...messages]), maxTokens: outputTokens,
-          routeRev: frame.routeRev, signal: active, ...(schemas.length && !closing ? { tools: schemas, toolChoice: allowTool ? 'auto' : 'none' } : {}) })
+          routeRev: frame.routeRev, signal: active, ...(schemas.length && (!closing || hasToolHistory) ? { tools: schemas, toolChoice: allowTool ? 'auto' : 'none' } : {}) })
       }
       let attempt = 0
       let reply
@@ -340,7 +342,8 @@ export async function runTurn({ permit, view, complete, source, limits, fitsRequ
           }
           const beforeReserve = stop()
           if (beforeReserve) return beforeReserve
-          if (!(nativeUsed ? nativeReserved : syncTrue(reserveCall, request))) return end('unavailable', 'budget_exhausted')
+          if (!(nativeUsed ? nativeReserved : effectReserved || syncTrue(reserveCall, request))) return end('unavailable', 'budget_exhausted')
+          effectReserved = false
           if (withPlugin) pluginApplied = true
           const beforeCall = stop()
           if (beforeCall) return beforeCall
@@ -458,6 +461,10 @@ export async function runTurn({ permit, view, complete, source, limits, fitsRequ
       const effectSpec = effectToolset.find(spec => spec.function.name === step.call.function.name)
       if (effectSpec) {
         if (!effectReady) return protocolFailure('tool_when_disabled')
+        // Don't execute an authorized external action when there is no budget
+        // for its result. The following model attempt consumes this reservation.
+        if (!syncTrue(reserveCall, Object.freeze({ ...requestFor(), toolChoice: 'none' }))) return end('unavailable', 'budget_exhausted')
+        effectReserved = true
         effects++
         toolName = step.call.function.name
         let effectStop

@@ -5,7 +5,8 @@ const ROLE = new Set(['llm','reply','memoryTurns','ownerFloor','search','vision'
   'quality','learning','fileFind','sites','warmth','shit','selfReview','humanize','affinity','memory','tone','private','voice','groups',
   'special','poke','qzone','autonomy','memes','agency','innerlife','space','pyexec','ear','proactiveGate','preferenceMining','fork',
   'projects','slang','emotionState','closure','addressing','privateAutonomy','autobio','hippocampusShadow','experiencePlan','sceneRecallV2'])
-const BINDINGS = new Set(['llm.baseUrl','llm.apiKey','llm.model', 'reply.groupIds','reply.groupMaxPer10Min','duel.opponents','stickers.learnFrom',
+const BINDINGS = new Set(['llm.baseUrl','llm.apiKey','llm.model','llm.maxTokenField','llm.runtimeEnabled','llm.toolApi','llm.visionApi',
+  'reply.groupIds','reply.groupMaxPer10Min','duel.opponents','stickers.learnFrom',
   'vision.baseUrl','vision.pythonPath','vision.cacheDir','vision.ollamaExe','vision.ollamaModels','vision.healthUrl','voice.py','voice.script',
   'voice.cwd','voice.archiveDir','voice.serverUrl','voice.serverPy','voice.serverScript','ear.url','ear.script','ear.py','ear.cwd','fileRead.allowDirs',
   'fileRead.materialsDir','fileFind.roots','sites.browser.script','learning.notesDir','shit.script','memory.permanentDir','qzone.recordFile',

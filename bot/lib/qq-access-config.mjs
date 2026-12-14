@@ -10,7 +10,7 @@ const APP_ID = /^[1-9]\d{4,23}$/u
 const SECRET = /^[\x21-\x7e]{1,300}$/u
 const REVERSE_SECRET = /^[A-Za-z0-9_-]{32,128}$/u
 const TYPES = ['official', 'onebot']
-const LAUNCHERS = ['napcat', 'llonebot', 'external']
+const LAUNCHERS = ['napcat', 'llonebot', 'snowluma', 'external']
 const LOOPBACK = new Set(['127.0.0.1', 'localhost', '[::1]'])
 const dict = value => value !== null && typeof value === 'object' && !Array.isArray(value)
 const field = (value, max) => typeof value === 'string' && value.length <= max && !/[\p{Cc}\p{Cf}]/u.test(value) ? value.trim() : null
@@ -62,6 +62,8 @@ function normalize(input, previous, { id, fromDisk = false } = {}) {
   if (expectedBot === null || (expectedBot && !QQ_ID.test(expectedBot)) || launcherPath === null || !LAUNCHERS.includes(input.launcher)) {
     throw bad('OneBot 账号或启动器设置无效。')
   }
+  if (previous && (previous.launcher === 'snowluma') !== (input.launcher === 'snowluma')) throw bad('请新增独立的接入，避免覆盖原有账号及凭据。')
+  if (input.launcher === 'snowluma' && (input.direction !== 'forward' || (launcherPath && (!/^[a-z]:[\\/]/i.test(launcherPath)||/[<>|*?:"]/u.test(launcherPath.slice(2)))))) throw bad('SnowLuma 需要本机正向 WS 服务和有效的本机安装目录。')
   const base = { id, label, kind: 'onebot', direction: input.direction, launcher: input.launcher, launcherPath, expectedBot }
   if (input.direction === 'reverse') {
     const { port } = input
@@ -73,6 +75,7 @@ function normalize(input, previous, { id, fromDisk = false } = {}) {
   if (input.direction !== 'forward') throw bad('请选择 OneBot 正向或反向 WebSocket。')
   const wsUrl = qqForwardUrl(input.wsUrl)
   if (!wsUrl) throw bad('正向地址须为本机 ws:// 或受保护的 wss://，不要带查询串或凭据。')
+  if (input.launcher === 'snowluma' && !LOOPBACK.has(new URL(wsUrl).hostname)) throw bad('SnowLuma 快速接入只连接本机 WS 服务。')
   const given = field(input.token ?? '', 300)
   const token = given || (previous?.direction === 'forward' && qqForwardUrl(previous.wsUrl) === wsUrl ? previous.token || '' : '')
   if (given === null || (token && !SECRET.test(token)) || (!LOOPBACK.has(new URL(wsUrl).hostname) && !token)) throw bad('正向令牌无效；非本机网关需要访问令牌。')

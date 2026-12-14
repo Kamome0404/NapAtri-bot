@@ -1,8 +1,10 @@
-// Atori Runtime 09: one request on the host's already verified Chat Completions route.
+// Atori Runtime: bounded Chat Completions on the operator's selected route.
 // No route discovery, retries, credential logging, or delivery.
 import { schemas, evidenceSchemas, actionSchemas } from './evidence-tools.mjs'
 import { MAX_RECENT_TURNS } from './context-view.mjs'
 import { outputTokenBudget } from '../model-token-budget.mjs'
+import { compatibleAnswerText, isChatApiKey, isChatModelId, isJsonContentType, isLoopbackUrl,
+  RUNTIME_CHAT_COMPAT, RUNTIME_NATIVE_THINKING } from '../model-api-route.mjs'
 
 // Nominal caller limit. The wire budget is scaled in encode for both checks and sending.
 export const MAX_OUTPUT_TOKENS = 4_096
@@ -18,10 +20,23 @@ const MAX_TOOL_RESULT_BYTES = 4_096
 const TOOL_ID = /^[A-Za-z0-9_.-]{1,128}$/
 const TOOLSETS = [...Object.values(evidenceSchemas), actionSchemas]
 const TOOL_NAMES = new Set(TOOLSETS.flat().map(tool => tool.function.name))
-const replyToolsets = new WeakSet()
+const replyToolsets = new WeakSet(), builtinToolsets = new WeakSet()
 const TOOL_WIRE_NAME = /^[A-Za-z0-9_-]{1,64}$/u
-const toolsetKnown = tools => TOOLSETS.includes(tools) || replyToolsets.has(tools)
+const toolsetKnown = tools => TOOLSETS.includes(tools) || replyToolsets.has(tools) || builtinToolsets.has(tools)
 const toolNameAllowed = (name, tools) => tools ? tools.some(spec => spec.function.name === name) : TOOL_NAMES.has(name)
+const NO_TOOLS = Object.freeze([])
+
+// Only canonical declarations are composable here. Merely naming a tool (or
+// supplying a similarly shaped declaration) cannot register or authorize it.
+export function composeRuntimeToolset(evidence, effects) {
+  if (evidence !== undefined && !Object.values(evidenceSchemas).includes(evidence)) return null
+  if (!Array.isArray(effects) || new Set(effects).size !== effects.length || effects.some(spec => !actionSchemas.includes(spec))) return null
+  if (!effects.length) return evidence ?? NO_TOOLS
+  if (!evidence) return actionSchemas
+  const tools = Object.freeze([...evidence, ...effects])
+  builtinToolsets.add(tools)
+  return tools
+}
 
 // Register a detached declaration only at the authenticated SDK bridge. This
 // does not grant invocation; the original turn still holds a one-use ticket.
@@ -70,7 +85,10 @@ function projectAssistantToolStep(message, thinking, tools) {
   const item = message.tool_calls[0]
   const { id, type } = item ?? {}
   const name = item?.function?.name
-  const raw = item?.function?.arguments
+  let raw = item?.function?.arguments
+  if (thinking === undefined && raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    try { raw = JSON.stringify(raw) } catch { return 'tool_arguments_shape' }
+  }
   if (type !== 'function' || typeof id !== 'string' || id.length > 128 || !TOOL_ID.test(id) || id !== id.trim() ||
       !toolNameAllowed(name, tools)) return 'tool_identity'
   if (!textFits(raw, MAX_TOOL_ARGUMENT_BYTES)) return 'tool_arguments_shape'
@@ -80,9 +98,20 @@ function projectAssistantToolStep(message, thinking, tools) {
   if (thinking === true && !textFits(reasoning, MAX_REASONING_BYTES)) return 'tool_reasoning_shape'
   if (thinking === false && reasoning != null && reasoning !== '') return 'tool_reasoning_shape'
   if (thinking === undefined && reasoning != null && !textFits(reasoning, MAX_REASONING_BYTES)) return 'tool_reasoning_shape'
+  const replay = thinking !== false && typeof reasoning === 'string' ? { reasoning_content: reasoning } : {}
+  if (thinking === undefined && message.reasoning_details != null) {
+    // Gateways may require reasoning_details to be passed back with their own
+    // assistant/tool pair. It never enters the final reply or another route.
+    const details = message.reasoning_details
+    if (!Array.isArray(details) || details.length > 64 || details.some(row => !row || typeof row !== 'object' || Array.isArray(row))) return 'tool_reasoning_shape'
+    try {
+      const json = JSON.stringify(details)
+      if (!textFits(json, MAX_REASONING_BYTES)) return 'tool_reasoning_shape'
+      replay.reasoning_details = Object.freeze(JSON.parse(json).map(row => Object.freeze(row)))
+    } catch { return 'tool_reasoning_shape' }
+  }
   const call = Object.freeze({ id, type, function: Object.freeze({ name, arguments: raw }) })
-  const assistant = Object.freeze({ role: 'assistant', content, tool_calls: Object.freeze([call]),
-    ...(thinking !== false && typeof reasoning === 'string' ? { reasoning_content: reasoning } : {}) })
+  const assistant = Object.freeze({ role: 'assistant', content, tool_calls: Object.freeze([call]), ...replay })
   return { call, assistant }
 }
 
@@ -152,29 +181,35 @@ async function readJson(response, signal) {
   }
 }
 
-/** `verifiedMode` is a host capability assertion, never inferred from a model name. */
+/** The host fixes the dialect, credentials and address before the turn. */
 export function createChatCompletion({ route, fetchImpl = globalThis.fetch, maxRequestBytes = MAX_REQUEST_BYTES } = {}) {
-  const { endpoint: address, model, key, verifiedMode, routeRev, temperature, reasoningEffort } = route ?? {}
-  const thinking = verifiedMode === 'thinking-native-v1'
-  if ((!thinking && verifiedMode !== 'nonthinking-native-v1') || !Number.isSafeInteger(routeRev) || routeRev < 0 ||
+  const { endpoint: address, model, key, verifiedMode, routeRev, temperature, reasoningEffort,
+    maxTokenField = 'max_tokens' } = route ?? {}
+  const compat = verifiedMode === RUNTIME_CHAT_COMPAT
+  const thinking = compat ? undefined : verifiedMode === RUNTIME_NATIVE_THINKING
+  if ((!compat && !thinking && verifiedMode !== 'nonthinking-native-v1') || !Number.isSafeInteger(routeRev) || routeRev < 0 ||
       typeof fetchImpl !== 'function' || !Number.isSafeInteger(maxRequestBytes) || maxRequestBytes < 1 || maxRequestBytes > MAX_REQUEST_BYTES ||
       typeof address !== 'string' || address.length > 2048 || /[\s\\?#]/u.test(address) ||
-      typeof model !== 'string' || model.length > 128 || !/^[A-Za-z0-9][A-Za-z0-9._:/-]*$/.test(model) || model !== model.trim() ||
-      typeof key !== 'string' || key.length > 4096 || !/^[\x21-\x7e]+$/.test(key) || key !== key.trim() ||
+      !(compat ? isChatModelId(model) : typeof model === 'string' && /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/.test(model)) ||
+      !isChatApiKey(key) || !['max_tokens', 'max_completion_tokens'].includes(maxTokenField) || !compat && maxTokenField !== 'max_tokens' ||
       (temperature != null && (!Number.isFinite(temperature) || temperature < 0 || temperature > 2)) ||
-      (reasoningEffort != null && (thinking ? !EFFORTS.has(reasoningEffort) : reasoningEffort !== 'none'))) {
+      (reasoningEffort != null && (thinking ? !EFFORTS.has(reasoningEffort) : compat || reasoningEffort !== 'none'))) {
     throw new TypeError('route_not_verified')
   }
   let endpoint
   try { endpoint = new URL(address) } catch { throw new TypeError('route_not_verified') }
-  if (endpoint.protocol !== 'https:' || endpoint.username || endpoint.password || endpoint.search || endpoint.hash ||
+  if (!(endpoint.protocol === 'https:' || compat && endpoint.protocol === 'http:' && isLoopbackUrl(endpoint)) ||
+      endpoint.username || endpoint.password || endpoint.search || endpoint.hash ||
       !endpoint.pathname.endsWith('/chat/completions')) throw new TypeError('route_not_verified')
   const url = endpoint.href
+  const headers = Object.freeze({ 'content-type': 'application/json',
+    ...(compat && key === 'local' && isLoopbackUrl(endpoint) ? {} : { authorization: `Bearer ${key}` }) })
 
-  // One encoder for admission and the actual HTTP body, including tool schema,
-  // the provider's reasoning replay, and JSON escaping.
+  // Fit and send the same request. The generic dialect does not send DeepSeek
+  // thinking settings or assume all APIs support optional sampling params.
   const encode = (messages, maxTokens, tools, toolChoice) => JSON.stringify({ model, messages, stream: false,
-    max_tokens: outputTokenBudget(maxTokens), thinking: { type: thinking ? 'enabled' : 'disabled' },
+    [maxTokenField]: outputTokenBudget(maxTokens),
+    ...(!compat ? { thinking: { type: thinking ? 'enabled' : 'disabled' } } : {}),
     ...(!thinking && temperature != null ? { temperature } : {}),
     ...(thinking && reasoningEffort != null ? { reasoning_effort: reasoningEffort } : {}),
     ...(tools ? { tools, tool_choice: toolChoice } : {}) })
@@ -199,14 +234,23 @@ export function createChatCompletion({ route, fetchImpl = globalThis.fetch, maxR
       const { body, tools, toolChoice } = packet
       if (bytes(body) > maxRequestBytes) return invalid('request_too_large')
       signal.throwIfAborted()
-      const response = await fetchImpl(url, { method: 'POST', signal, redirect: 'error',
-        headers: { 'content-type': 'application/json', authorization: `Bearer ${key}` }, body })
+      const response = await fetchImpl(url, { method: 'POST', signal, redirect: 'error', headers, body })
+      const mime = response?.headers?.get('content-type')
       if (signal.aborted || response?.redirected || response?.status !== 200 || response.ok !== true) {
+        let reason = response?.status === 429 ? 'provider_rate_limited' : 'provider_http'
+        if (compat && !signal.aborted && !response?.redirected && [400, 422].includes(response?.status) && response.body && isJsonContentType(mime)) {
+          try {
+            const error = (await readJson(response, signal))?.error
+            const unsupported = ['unsupported_parameter', 'unsupported_value', 'not_supported'].includes(error?.code) ||
+              /(?:not supported|does not support|unsupported|unrecognized|unknown parameter)/iu.test(String(error?.message || '').slice(0, 600))
+            if (unsupported && ['max_tokens', 'max_completion_tokens'].includes(error?.param)) reason = 'provider_token_field_unsupported'
+            if (unsupported && tools && (['tools', 'tool_choice'].includes(error?.param) || /(?:tool calling|function calling|\btools\b)/iu.test(String(error?.message || '').slice(0, 600)))) reason = 'provider_tools_unsupported'
+          } catch {} // Error text and headers are deliberately never exposed.
+        }
         cancelBody(response)
-        return invalid(signal.aborted ? 'provider_cancelled' : response?.status === 429 ? 'provider_rate_limited' : 'provider_http')
+        return invalid(signal.aborted ? 'provider_cancelled' : reason)
       }
-      const mime = response.headers.get('content-type')?.split(';', 1)[0].trim().toLowerCase()
-      if (!response.body || mime !== 'application/json') {
+      if (!response.body || !(compat ? isJsonContentType(mime) : mime?.split(';', 1)[0].trim().toLowerCase() === 'application/json')) {
         cancelBody(response)
         return invalid('provider_response')
       }
@@ -214,26 +258,30 @@ export function createChatCompletion({ route, fetchImpl = globalThis.fetch, maxR
       const usage = completionUsage(result?.usage)
       const choice = Array.isArray(result?.choices) && result.choices.length === 1 ? result.choices[0] : null
       const message = choice?.message
-      if (result?.model !== model) return invalid('provider_protocol', usage, 'model_mismatch')
-      if (choice?.index !== 0) return invalid('provider_protocol', usage, 'choice_shape')
+      if (compat ? result?.model != null && !isChatModelId(result.model) : result?.model !== model)
+        return invalid('provider_protocol', usage, 'model_mismatch')
+      if (!choice || !(choice.index === 0 || compat && choice.index === undefined)) return invalid('provider_protocol', usage, 'choice_shape')
+      if (compat && result.error != null) return invalid('provider_response', usage)
       if (message?.role !== 'assistant') return invalid('provider_protocol', usage, 'message_role')
       if (message.function_call != null) return invalid('provider_protocol', usage, 'legacy_function_call')
       if (message.refusal) return invalid('provider_protocol', usage, 'provider_refusal')
       if (message.server_tool_calls != null && (!Array.isArray(message.server_tool_calls) || message.server_tool_calls.length)) {
         return invalid('provider_protocol', usage, 'unexpected_server_tool')
       }
-      if (!thinking && message.reasoning_content != null && message.reasoning_content !== '') return invalid('provider_mode', usage)
-      if (choice.finish_reason === 'tool_calls') {
+      if (thinking === false && message.reasoning_content != null && message.reasoning_content !== '') return invalid('provider_mode', usage)
+      if (choice.finish_reason === 'tool_calls' || compat && choice.finish_reason === 'tool_use') {
         if (!tools || toolChoice !== 'auto') return invalid('provider_protocol', usage, 'tool_when_disabled')
         const step = projectAssistantToolStep(message, thinking, tools)
         if (typeof step === 'string') return invalid('provider_protocol', usage, step)
-        return tools.some(spec => spec.function.name === step.call.function.name) ? Object.freeze({ kind: 'tool', ...step, usage })
-          : invalid('provider_protocol', usage, 'tool_identity')
+        if (compat && key !== 'local' && step.call.function.arguments.includes(key)) return invalid('provider_protocol', usage, 'tool_arguments_shape')
+        return Object.freeze({ kind: 'tool', ...step, usage })
       }
-      if (choice.finish_reason !== 'stop' || (message.tool_calls != null &&
-          (!Array.isArray(message.tool_calls) || message.tool_calls.length)) ||
-          !textFits(message.content, MAX_DRAFT_BYTES) || !message.content.trim()) return invalid('provider_not_final', usage)
-      return Object.freeze({ kind: 'final', text: message.content.trim(), usage })
+      const text = compat ? compatibleAnswerText(message.content, MAX_DRAFT_BYTES) :
+        textFits(message.content, MAX_DRAFT_BYTES) ? message.content.trim() : null
+      if (!(choice.finish_reason === 'stop' || compat && choice.finish_reason === 'end_turn') || (message.tool_calls != null &&
+          (!Array.isArray(message.tool_calls) || message.tool_calls.length)) || !text || (compat &&
+          (hasToolProtocolText(text) || /@@ATORI_/iu.test(text) || key !== 'local' && text.includes(key)))) return invalid('provider_not_final', usage)
+      return Object.freeze({ kind: 'final', text, usage })
     } catch { return invalid(signal?.aborted ? 'provider_cancelled' : 'provider_unavailable') }
   }
 
@@ -248,5 +296,18 @@ export function createChatCompletion({ route, fetchImpl = globalThis.fetch, maxR
       try { const packet = prepare(request); return !!packet && bytes(packet.body) <= maxRequestBytes }
       catch { return false }
     },
+  }))
+}
+
+// A tool-enabled request and its tool-history continuation use the same
+// explicitly configured carrier. HTTP failures never try another provider.
+export function createRuntimeCompletion({ route, toolRoute, fetchImpl, maxRequestBytes } = {}) {
+  const primary = createChatCompletion({ route, fetchImpl, maxRequestBytes })
+  if (!toolRoute) return primary
+  const tools = createChatCompletion({ route: toolRoute, fetchImpl, maxRequestBytes })
+  const select = request => request?.tools !== undefined ? tools : primary
+  return Object.freeze(Object.assign(request => select(request)(request), {
+    messageBudget: (maxTokens, toolset) => (toolset ? tools : primary).messageBudget(maxTokens, toolset),
+    fitsRequest: request => select(request).fitsRequest(request),
   }))
 }

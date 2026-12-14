@@ -160,7 +160,9 @@ import { createGroupLink, groupDraftTextCheck, groupReadingBlocks } from './lib/
 import { chooseReplyAngle } from './lib/atori-runtime/reply-angle.mjs'
 import { RUNTIME_RECOVERED_SOURCE, VISUAL_REPLY_PLACEHOLDER } from './lib/atori-runtime/context-view.mjs'
 import { compareRuntimeEvidence, prepareRuntimeText, runTurn, pluginDraftCurrent, structuredPluginDraft } from './lib/atori-runtime/turn.mjs'
-import { createChatCompletion, hasToolProtocolText } from './lib/atori-runtime/chat-completion.mjs'
+import { createRuntimeCompletion, hasToolProtocolText } from './lib/atori-runtime/chat-completion.mjs'
+import { capabilityModelRoute, chatOutputTokenField, compatibleAnswerText, isNativeFlashChat, preparePluginModelRequest,
+  runtimeModelProfile, RUNTIME_CHAT_COMPAT } from './lib/model-api-route.mjs'
 import { outputTokenBudget } from './lib/model-token-budget.mjs'
 import { createBoundedEvidenceSource, evidenceSchemas, qzonePostTool } from './lib/atori-runtime/evidence-tools.mjs'
 
@@ -168,6 +170,7 @@ import { renderCard, roleNamePattern } from './lib/persona-card.mjs'
 import { installCardTable } from './lib/release-runtime.mjs'
 import { byReleaseEnvironment, installationKey, normalizeReleaseQzoneGrants, permitsPacket, preparedRelease, readInstallCard, releaseBootIssues,
   portableModelSettings, replaceJson, releaseMarker, writeReleaseRosterPolicy } from './lib/release-runtime.mjs'
+import { probeSnowLuma, checkSnowLumaVersion, probeNapCat, checkNapCatVersion } from './lib/snowluma.mjs'
 import { readNapcatIdentity, napcatSocketUrl, createNapcatRoster, verifiedNapcatId, rosterMayReply, changeRosterGrant, createManualGroupBroadcast } from './lib/release-roster.mjs'
 import { oneBotBootConfig, readQqRegistry } from './lib/qq-access-config.mjs'
 import { acquirePortableQqLease, openPortableQqControl } from './lib/qq-portable-control.mjs'
@@ -270,8 +273,8 @@ try {
     bootControl = await openPortableQqControl({ home:HERE, cfg:inputConfig, connection:activeQq, boot, onStop:stopBoot,
       getState() { return { state:bootError ? 'blocked' : reverseOneBot?.status().state || startupState,
         lastError:bootError ? (bootError + (bootErrorDetail ? '：' + bootErrorDetail : '')) : (reverseOneBot?.status().lastError || ''),connected:false } } })
+    let learned
     try {
-      let learned
       if (reversing) {
         const { startOneBotReverse } = await import('./lib/onebot-reverse.mjs')
         reverseOneBot = await startOneBotReverse(activeQq)
@@ -282,9 +285,10 @@ try {
         let wsAttempt = 0
         while (!stopping && !learned) {
           wsAttempt++
-          try { learned = await readNapcatIdentity(effective.napcat); diag('forward identity ok', { attempt: wsAttempt, learned }) }
+          try { learned = activeQq.launcher === 'snowluma' ? await probeSnowLuma(activeQq) : activeQq.launcher==='napcat' ? await probeNapCat({...effective.napcat,expectedBot:activeQq.expectedBot}) : await readNapcatIdentity(effective.napcat); diag('forward identity ok', { attempt: wsAttempt, learned }) }
           catch (e) {
-            startupState='forward_waiting_login'
+            if (['snowluma_wrong_service','snowluma_wrong_account','napcat_wrong_service','napcat_wrong_account'].includes(e.code)) throw e
+            startupState=activeQq.launcher === 'snowluma' ? 'snowluma_waiting' : 'forward_waiting_login'
             if (wsAttempt <= 3 || wsAttempt % 10 === 0) diag('forward identity failed', { attempt: wsAttempt, url: effective?.napcat?.wsUrl, error: e?.message || String(e) })
             await new Promise(resolve => setTimeout(resolve,3500))
           }
@@ -718,14 +722,11 @@ if (!apiKey) { console.error('没有 API Key'); process.exit(1) }
 // AstrBot's native Provider uses the existing configured model here. No
 // upstream credentials, alternate endpoint or platform permission is exported.
 async function astrbotModelRequest(llm, body, signal, reasoningEffort = llm.reasoningEffort) {
-  if (!body || typeof body!=='object' || Array.isArray(body) || !Array.isArray(body.messages) || body.model!==llm.model)
-    return Response.json({error:{message:'Requested model is not configured in NapAtri',type:'invalid_request_error'}},{status:400})
-  const payload={...body}
-  if (reasoningEffort && /deepseek-(v4-pro|flash)/i.test(llm.model) && payload.reasoning_effort===undefined)
-    payload.reasoning_effort=String(reasoningEffort)
-  return fetch(`${llm.baseUrl}/chat/completions`, {
+  const wire = preparePluginModelRequest(llm, body, reasoningEffort)
+  if (!wire) return Response.json({error:{message:'Requested model or capability is not configured in NapAtri',type:'invalid_request_error'}},{status:400})
+  return fetch(wire.endpoint, {
     method:'POST',redirect:'error',signal:AbortSignal.any([signal,AbortSignal.timeout(180000)]),
-    headers:{'content-type':'application/json',authorization:`Bearer ${llm.apiKey}`},body:JSON.stringify(payload),
+    headers:wire.headers,body:JSON.stringify(wire.payload),
   })
 }
 
@@ -2008,27 +2009,34 @@ function normBaseUrl(u) {
 async function model(messages, temperature, maxTokens, modelName, signal, { lengthRetryTokens, retryLength = true } = {}) {
   if (INSTALL) messages = messages.map(m => m?.role === 'system' && typeof m.content === 'string' ? { ...m, content: installationVoice(m.content) } : m)
   const useModel = modelName || cfg.llm.model
+  const compatibility = !!INSTALL && !isNativeFlashChat(cfg.llm.baseUrl, useModel)
+  const tokenField = compatibility ? chatOutputTokenField(cfg.llm) ?? 'max_tokens' : 'max_tokens'
+  const publicText = result => {
+    const raw = result?.choices?.[0]?.message?.content
+    return compatibility ? compatibleAnswerText(raw, 64_000) || '' : (raw || '').trim()
+  }
   const makeBody = (budget) => {
-    const b = { model: useModel, messages, temperature, max_tokens: outputTokenBudget(budget) }
-    if (cfg.llm.reasoningEffort && /deepseek-(v4-pro|flash)/i.test(useModel)) b.reasoning_effort = String(cfg.llm.reasoningEffort)
+    const b = { model: useModel, messages, ...(tokenField === 'max_tokens' ? { temperature } : {}), [tokenField]: outputTokenBudget(budget) }
+    if (cfg.llm.reasoningEffort && (!INSTALL || cfg.llm.baseUrl === 'https://api.deepseek.com') && /deepseek-(v4-pro|flash)/i.test(useModel)) b.reasoning_effort = String(cfg.llm.reasoningEffort)
     return b
   }
   let res = await fetch(`${cfg.llm.baseUrl.replace(/\/$/, '')}/chat/completions`, {
-    method: 'POST', signal: signal || AbortSignal.timeout(45000),
+    method: 'POST', redirect: 'error', signal: signal || AbortSignal.timeout(45000),
     headers: { 'content-type': 'application/json', authorization: `Bearer ${apiKey}` },
     body: JSON.stringify(makeBody(maxTokens))
   })
-  if (!res.ok) throw new Error(`模型 ${res.status}: ${(await res.text()).slice(0, 200)}`)
+  if (!res.ok) { await res.body?.cancel().catch(() => {}); throw new Error(`模型 HTTP ${res.status}`) }
   let j = await res.json()
-  let content = (j.choices?.[0]?.message?.content || '').trim()
+  let content = publicText(j)
   if (retryLength && !content && /deepseek-(v4-pro|flash)/i.test(useModel) && j.choices?.[0]?.finish_reason === 'length') {
     const retryBudget = lengthRetryTokens ?? Math.max(800, Number(maxTokens || 0) * 3)
     res = await fetch(`${cfg.llm.baseUrl.replace(/\/$/, '')}/chat/completions`, {
-      method: 'POST', signal: signal || AbortSignal.timeout(60000),
+      method: 'POST', redirect: 'error', signal: signal || AbortSignal.timeout(60000),
       headers: { 'content-type': 'application/json', authorization: `Bearer ${apiKey}` },
       body: JSON.stringify(makeBody(retryBudget))
     })
-    if (res.ok) { j = await res.json(); content = (j.choices?.[0]?.message?.content || '').trim() }
+    if (res.ok) { j = await res.json(); content = publicText(j) }
+    else await res.body?.cancel().catch(() => {})
   }
   if (!content) {
     try {
@@ -2081,13 +2089,17 @@ async function renderProactiveText({ phase, facts } = {}) {
 async function modelToolMessage(messages, tools, temperature, maxTokens, modelName) {
   const useModel = modelName || cfg.llm.model
   const body = { model: useModel, messages, temperature, max_tokens: outputTokenBudget(tools ? Math.max(maxTokens || 0, 3000) : maxTokens) }
-  if (cfg.llm.reasoningEffort && /deepseek-(v4-pro|flash)/i.test(useModel)) body.reasoning_effort = String(cfg.llm.reasoningEffort)
+  if (cfg.llm.reasoningEffort && (!INSTALL || cfg.llm.baseUrl === 'https://api.deepseek.com') && /deepseek-(v4-pro|flash)/i.test(useModel)) body.reasoning_effort = String(cfg.llm.reasoningEffort)
   if (tools) { body.tools = tools; body.tool_choice = 'auto' }
-  const res = await fetch(`${cfg.llm.baseUrl.replace(/\/$/, '')}/chat/completions`, {
-    method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${apiKey}` },
-    body: JSON.stringify(body), signal: AbortSignal.timeout(60000)
+  const wire = INSTALL && useModel === cfg.llm.model ? preparePluginModelRequest({ ...cfg.llm, apiKey }, body) : {
+    endpoint: `${cfg.llm.baseUrl.replace(/\/$/, '')}/chat/completions`, headers: { 'content-type': 'application/json', authorization: `Bearer ${apiKey}` }, payload: body,
+  }
+  if (!wire) throw new Error('模型工具接口配置无效')
+  const res = await fetch(wire.endpoint, {
+    method: 'POST', redirect: 'error', headers: wire.headers,
+    body: JSON.stringify(wire.payload), signal: AbortSignal.timeout(60000)
   })
-  if (!res.ok) throw new Error(`模型工具接口 ${res.status}`)
+  if (!res.ok) { await res.body?.cancel().catch(() => {}); throw new Error(`模型工具接口 HTTP ${res.status}`) }
   const j = await res.json()
   if (!j.choices?.[0]?.message) throw new Error('模型工具接口没有消息')
   return j.choices[0].message
@@ -2821,7 +2833,7 @@ const VISION = createVisionDescribe({
 })
 const visionDescribe = (...a) => VISION.visionDescribe(...a)
 const FLASH_IMAGES = createFlashImageTurn({ wire: createFlashVisionWire({
-  route: () => ({ baseUrl: cfg.llm.baseUrl, model: cfg.llm.model, key: apiKey }),
+  route: () => ({ ...cfg.llm, key: apiKey }),
   getImage: file => call('get_image', { file }, 2_500), cacheDir: MEDIA_CACHE.imgDir,
 }), log })
 const FLASH_BURSTS = createFlashImageBursts({ schedule: enqueueGroup,
@@ -6280,6 +6292,7 @@ function recordSpokenIntent(sentNow, target, runtimeSource) {
 const flashQuoteRoutes = new WeakMap(), flashQuoteReads = new WeakMap(), flashMediaCalls = new WeakMap()
 
 function fetchFlashQuote(data) {
+  if (!FLASH_IMAGES.available()) return null
   if (flashQuoteReads.has(data)) return flashQuoteReads.get(data)
   const login = atoriRuntimeLogin, origin = qqConversationOrigin(data, selfId)
   if (!login || !origin?.spokenAt || !flashReplyId(data)) return null
@@ -6366,6 +6379,9 @@ function scopedReplyPicture(data, target) {
   const required = attached || flashQuoteRoutes.has(data) || flashMediaCalls.has(data) || !!(quoted?._flashImageSlots?.length || quoted?.images?.length || quoted?._imageAttached)
   if (!required && !(target._replyMessageId && (inGroup ? groupTextNeedsLegacyVision({ ...(INSTALL ? { named: groupNamedAddressCandidate } : {}), items: local, target,
     selfId, explicitOnly: true, sourceCurrent: row => !row._replySourceRevoked && !isForgotten(FORGET_FILE, String(row.msgId || '')) }) : asksToLookAtImage(target.text)))) return null
+  // An explicitly disabled vision route leaves these inputs to the original
+  // media handler before any Runtime picture reply is claimed.
+  if (!FLASH_IMAGES.available()) return { legacy: true }
   const size = position && attached ? flashBurstSize(data, String(selfId || '')) : 0
   return captureFlashImageInput(data, target, { earlyPrivateMember: size > 0 }).then(turn => ({ turn, required, position, size }))
 }
@@ -6568,8 +6584,8 @@ async function replyFlow(data, target, reason, countIt = true, preparedFlash = n
     log('[Runtime] scoped', JSON.stringify({ scope: isPrivate ? 'private-media' : 'group-media', reason: 'visual_source_unavailable' }))
     return
   }
-  if (!chosenVisual && privatePosition && !target._privateTuned && !target.images?.length && !target._imageAttached && ATORI_RUNTIME?.admit(data, target)) return
-  if (!chosenVisual && data.message_type === 'group' && (recentQuote || !flashQuoteRoutes.has(data)) && !flashMediaCalls.has(data) &&
+  if (!chosenVisual && !visual?.legacy && privatePosition && !target._privateTuned && !target.images?.length && !target._imageAttached && ATORI_RUNTIME?.admit(data, target)) return
+  if (!chosenVisual && !visual?.legacy && data.message_type === 'group' && (recentQuote || !flashQuoteRoutes.has(data)) && !flashMediaCalls.has(data) &&
       ATORI_RUNTIME?.admitGroup(data, target, reason, countIt, recentQuote || undefined)) return
   if (recentQuote) return // This exact source does not grant a different reply lane.
   if (data.message_type === 'group' && reason === '补话') return
@@ -6625,7 +6641,7 @@ async function replyFlow(data, target, reason, countIt = true, preparedFlash = n
   const claimPrivatePicture = () => !privatePicture || (target._turnMaterialCurrent?.() === true && privatePosition.latest() &&
     privateIncomingEpoch.get(privatePosition.uid) === data._runtimeInboundSeq &&
     (privatePictureClaimed || (privatePictureClaimed = ATORI_RUNTIME?.claimPrivateInputs?.(privatePosition.uid, privatePicture.sources || [privatePosition.id]) === true)))
-  const scopedReply = ATORI_RUNTIME?.replyScoped(data, target, countIt)
+  const scopedReply = !visual?.legacy && ATORI_RUNTIME?.replyScoped(data, target, countIt)
   if (scopedReply) { await scopedReply; return }
   if (portableEnabled && isPrivate && (!privatePicture || isOwner(data.user_id))) {
     try {
@@ -10738,7 +10754,9 @@ const readBody = (req) => new Promise(resolve => {
           connected: !!(ws && ws.readyState === 1 && (!INSTALL || atoriRuntimeLogin?.socket === ws)),
           ...(INSTALL ? { install: { key: installationKey(HERE), profile:INSTALL.settings.profile,botUid:INSTALL.settings.botUid,ownerUid:INSTALL.settings.ownerUid,
             connection:{id:activeQq.id,kind:'onebot',direction:activeQq.direction},fullAtori:INSTALL.table?.bundled === true,tableFiles:INSTALL.table?.count || 0,
-            name: ACTOR, mode: INSTALL.native ? 'runtime' : 'legacy', roster: RELEASE_ROSTER.status(), sync: releasePolicy.sync, features: releasePolicy.features, eventMemory: portableEnabled } } : {}),
+            name: ACTOR, mode: INSTALL.runtimeModel ? 'runtime' : 'legacy', modelProtocol: INSTALL.runtimeModel?.verifiedMode || '',
+            toolModelOverride: !!cfg.llm.toolApi, visionRouteConfigured: FLASH_IMAGES.available(),
+            roster: RELEASE_ROSTER.status(), sync: releasePolicy.sync, features: releasePolicy.features, eventMemory: portableEnabled } } : {}),
           owners: cfg.owners || [],
           groups: [...groupBuf.keys()].filter(isRealGroupId),
           quota: [...groupBuf.keys()].filter(isRealGroupId).map(g => ({ gid: g, used: recentReplies(`g:${g}`).length, max: QUOTA_ON ? MAX_PER_10MIN : 0, off: !QUOTA_ON })),
@@ -11721,8 +11739,9 @@ function attachOneBotSocket(incoming) {
     ws = incoming
   } else {
     const url = INSTALL ? napcatSocketUrl(cfg.napcat) : `${cfg.napcat.wsUrl}?access_token=${encodeURIComponent(cfg.napcat.token)}`
-    log('连接 NapCat：', cfg.napcat.wsUrl)
-    diag('connecting NapCat', { url: cfg.napcat.wsUrl })
+    const peer = INSTALL && activeQq.launcher === 'snowluma' ? 'SnowLuma' : 'OneBot'
+    log('连接 '+peer+'：', cfg.napcat.wsUrl)
+    diag('connecting '+peer, { url: cfg.napcat.wsUrl })
     ws = new WebSocket(url)
   }
   const runtimeSocket = ws
@@ -11878,6 +11897,11 @@ function attachOneBotSocket(incoming) {
     log('已连接 OneBot11')
     diag('OneBot ws open', { url: cfg.napcat.wsUrl, reverse: !!incoming })
     try {
+      if (INSTALL && (activeQq.launcher === 'snowluma' || (activeQq.launcher === 'napcat' && activeQq.direction==='forward'))) {
+        const verify=activeQq.launcher==='snowluma'?checkSnowLumaVersion:checkNapCatVersion
+        verify(await call('get_version_info', {}, 5000))
+        if (ws !== runtimeSocket || runtimeSocket.readyState !== 1 || transportClosed) return
+      }
       const me = await call('get_login_info', {})
       if (ws !== runtimeSocket || runtimeSocket.readyState !== 1 || transportClosed) return
       const login = INSTALL ? verifiedNapcatId(me) : me?.data?.user_id
@@ -11986,7 +12010,7 @@ if (!INSTALL) startServiceOnce('voiceIdle', function startVoiceIdleWatch() {
         }, 3000)
       }
     } catch (e) {
-      log('get_login_info 失败：', e.message)
+      log('OneBot 接入核验失败：', e.message)
       // An open socket without a verified login must use the original reconnect path.
       if (!verifiedAccount && ws === runtimeSocket && runtimeSocket.readyState === 1 && !PILOT.state.shuttingDown) runtimeSocket.close()
     }
@@ -12277,13 +12301,21 @@ function makeAtoriOwnerRuntime() {
   }
   const groupLoginCurrent = login => !!login && login === atoriRuntimeLogin && login.socket === ws && ws?.readyState === 1 &&
     qq(selfId) === account && setting.mode === 'owner-private' && (ownerless || isOwner(owner))
+  const bootModel = INSTALL ? INSTALL.runtimeModel : runtimeModelProfile(cfg.llm)
+  const compatibleText = bootModel?.verifiedMode === RUNTIME_CHAT_COMPAT
   function verifiedCompletion(group = false) {
-    if (setting.mode !== 'owner-private' || !(group ? groupLoginCurrent(atoriRuntimeLogin) : live()) || qualityOn() || cfg.llm.model !== 'deepseek-flash' ||
-        cfg.llm.reasoningEffort !== 'low' || setting.verifiedMode !== 'thinking-native-v1') return null
-    const endpoint = new URL(`${String(cfg.llm.baseUrl).replace(/\/$/, '')}/chat/completions`)
-    if (endpoint.origin !== 'https://api.deepseek.com' || endpoint.href !== setting.endpoint) return null
-    return complete ??= createChatCompletion({ route: { endpoint: endpoint.href, model: cfg.llm.model, key: apiKey,
-      verifiedMode: setting.verifiedMode, reasoningEffort: 'low', routeRev: 1 }, maxRequestBytes: requestBytes })
+    if (setting.mode !== 'owner-private' || !(group ? groupLoginCurrent(atoriRuntimeLogin) : live()) || qualityOn() ||
+        !bootModel || !INSTALL && compatibleText || bootModel.model !== cfg.llm.model ||
+        bootModel.verifiedMode !== setting.verifiedMode || bootModel.endpoint !== setting.endpoint ||
+        !compatibleText && cfg.llm.reasoningEffort !== 'low') return null
+    if (complete) return complete
+    try {
+      const toolRoute = INSTALL && cfg.llm.toolApi !== undefined ? capabilityModelRoute({ ...cfg.llm, apiKey }, 'toolApi') : null
+      if (INSTALL && cfg.llm.toolApi !== undefined && !toolRoute) return null
+      complete = createRuntimeCompletion({ route: { ...bootModel, key: apiKey, routeRev: 1 },
+        toolRoute: toolRoute ? { ...toolRoute, routeRev: 1 } : null, maxRequestBytes: requestBytes })
+      return complete
+    } catch { return null }
   }
   function ownerPolicy() {
     if (!owner || !isOwner(owner)) return null
@@ -13163,7 +13195,7 @@ function makeAtoriOwnerRuntime() {
       }
       const replyAngle = !legacyReaderHit && !wantsRecall && !wantsLater && !asksOwnEmotion && !recallOnly && !source && !laterUnavailable
         ? { relationship: 'owner', eventPage: autoPages.find(page => page.ref.source === 'portable-owner') } : null
-      let qzAction = runtimeQzoneAction()
+      let qzAction = toolReads < 2 ? runtimeQzoneAction() : null // keep the existing three-attempt ceiling
       if (qzAction && !addBlock(qzAction.prompt)) qzAction = null
       return { baseSystem: blocks.join('\n\n'), baseRefs, onConfirmedDelivery, moduleTrace, source, laterUnavailable, contextExtras, recent, replyAngle,
         ...(qzAction ? { effectTools: qzAction.tools, effectInvoke: qzAction.invoke } : {}),
@@ -13716,7 +13748,8 @@ function makeAtoriOwnerRuntime() {
   }
   function observeGroup(d, socket) {
     const session = atoriRuntimeLogin, gid = qq(d?.group_id), uid = qq(d?.user_id), id = messageId(d?.message_id)
-    if (session?.socket !== socket || !groupLoginCurrent(session) || d?.message_type !== 'group' || d.post_type !== 'message' ||
+    if (session?.socket !== socket || !groupLoginCurrent(session) || compatibleText && !verifiedCompletion(true) ||
+        d?.message_type !== 'group' || d.post_type !== 'message' ||
         qq(d.self_id) !== account || !groupEnabled(gid) || !uid || uid === account || !id ||
         (d.sender?.user_id != null && qq(d.sender.user_id) !== uid)) return
     groupInputs.set(d, { session, gid, uid, id, revision: null, counted: false })
@@ -13734,6 +13767,7 @@ function makeAtoriOwnerRuntime() {
     const gid = qq(d.group_id)
     if (!groupEnabled(gid)) return // old, unbound scanner path
     const input = groupRows.get(row)
+    if (!input && compatibleText && !verifiedCompletion(true)) return // not admitted; keep the original scanner lane
     if (!input || !groupLoginCurrent(input.session) || input.gid !== gid || input.id !== messageId(d.message_id) ||
         input.uid !== qq(row.uid) || row._replySourceRevoked) return false
     groupInputs.set(d, { session: input.session, gid, uid: input.uid, id: input.id, row, revision: groupRecallRevision(gid), counted: false })
@@ -14056,6 +14090,7 @@ function makeAtoriOwnerRuntime() {
       if (scopedReplay(d)) return 'replay'
       const prior = native ? replay(d) : null
       if (prior?.claimed === true) return 'replay'
+      if (compatibleText && !verifiedCompletion()) return null
       const position = observePrivateOrder(d)
       if (position === 'duplicate') return 'replay'
       const contact = position && observePrivateContact(d, position)
@@ -14067,6 +14102,7 @@ function makeAtoriOwnerRuntime() {
       return contact ? 'tracked' : null
     },
     admit(d, target) {
+      if (compatibleText && !verifiedCompletion()) return false
       const native = matches(d)
       if (native && ordinary(target)) {
         const prior = replay(d)

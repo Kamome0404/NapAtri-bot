@@ -9,6 +9,8 @@ import { readRoleTable, checkCustomRoleTable, saveCustomRoleTable } from './role
 import { applyAtoriDefaults } from './atori-settings.mjs'
 import { oneBotBootConfig, readQqRegistry } from './qq-access-config.mjs'
 import { normalizeMediaBindings, isPortableAsrBound } from './portable-media.mjs'
+import { capabilityModelRoute, chatOutputTokenField, isChatModelId, isNativeFlashChat, modelBase, runtimeModelProfile, RUNTIME_NATIVE_THINKING } from './model-api-route.mjs'
+export { modelBase } from './model-api-route.mjs'
 
 // Compatibility marker: display branding is independent of this on-disk format.
 export const RELEASE_ID = 'portable-qq-framework-v1'
@@ -92,19 +94,12 @@ export function installStatePaths(home, installation = {}) {
     hippocampus: join(root, 'hippocampus.sqlite'), reminderDb: join(root, 'reminders.sqlite'),
     rosterFile: join(home, 'data', 'accounts', account + '.json'), roleLock: join(home, 'data', 'bot.lock'), runner: join(home, 'data', 'runner.json') })
 }
-export function modelBase(value) {
-  try {
-    const u = new URL(String(value || '').trim().replace(/\/+$/u, '').replace(/\/chat\/completions$/iu, ''))
-    if (u.username || u.password || u.search || u.hash || !(u.protocol === 'https:' || (u.protocol === 'http:' && LOCAL.has(u.hostname)))) return ''
-    return u.href.replace(/\/+$/u, '')
-  } catch { return '' }
-}
 // Shared by the existing cold-start resource port and the verified runtime.
 // Platform identity must not decide or copy these operator-owned settings.
 export function portableModelSettings(llm, env = process.env) {
   const baseUrl = modelBase(llm?.baseUrl)
   return { ...llm, baseUrl, apiKey: String(llm?.apiKey || env.BOT_LLM_API_KEY || 'local').trim(),
-    ...(baseUrl === 'https://api.deepseek.com' && llm?.model === 'deepseek-flash' ? { reasoningEffort: 'low' } : {}) }
+    ...(isNativeFlashChat(baseUrl, llm?.model) ? { reasoningEffort: 'low' } : {}) }
 }
 export function gatewayUrl(value) {
   try {
@@ -196,8 +191,15 @@ export function releaseBootIssues(config, env = process.env) {
       jobs.push('OneBot 反向端口不能和控制台或控制 API 共用')
     }
   }
-  if (!base || !/^[a-zA-Z0-9_.:/-]{1,90}$/u.test(config.llm?.model || '') ||
-      (!String(config.llm?.apiKey || env.BOT_LLM_API_KEY || '').trim() && base && !LOCAL.has(new URL(base).hostname))) jobs.push('填写模型地址、模型名和适用的 API Key')
+  const llm = config.llm
+  if (!base || !isChatModelId(llm?.model) || !chatOutputTokenField(llm) ||
+      (llm?.runtimeEnabled !== undefined && typeof llm.runtimeEnabled !== 'boolean') ||
+      (!String(llm?.apiKey || env.BOT_LLM_API_KEY || '').trim() && base && !LOCAL.has(new URL(base).hostname))) jobs.push('填写模型地址、模型名和适用的 API Key，并检查模型高级选项')
+  if (llm?.runtimeEnabled !== false) {
+    const model = portableModelSettings(llm, env)
+    if (llm?.toolApi !== undefined && !capabilityModelRoute(model, 'toolApi')) jobs.push('填写有效的工具模型地址、模型名和对应 API Key')
+    if (llm?.visionApi !== undefined && llm.visionApi !== false && !capabilityModelRoute(model, 'visionApi')) jobs.push('填写有效的看图模型地址、模型名和对应 API Key')
+  }
   if (!/^[a-f0-9]{64}$/u.test(config.webui?.controlToken || '')) jobs.push('生成本机控制令牌')
   return jobs
 }
@@ -252,8 +254,9 @@ export function preparedRelease(home, config, env = process.env, verifiedBot) {
     config = applyAtoriDefaults(config,table.metadata.preset,generic)
   }
   const llm = portableModelSettings(config.llm,env)
-  const p = installStatePaths(home, i), base = llm.baseUrl, gateway = gatewayUrl(config.napcat.wsUrl)
-  const native = base === 'https://api.deepseek.com' && llm.model === 'deepseek-flash'
+  const p = installStatePaths(home, i), gateway = gatewayUrl(config.napcat.wsUrl)
+  const runtimeModel = runtimeModelProfile(llm)
+  const native = runtimeModel?.verifiedMode === RUNTIME_NATIVE_THINKING
   const settings = Object.freeze({ ...i, allowedGroups: Object.freeze(groupIds(i.allowedGroups)) })
   const policy = readReleaseRosterPolicy(p, settings, raw.botUid === verifiedBot ? config : {})
   // This switch only enables the entry. It must never change per-peer consent or stored records.
@@ -275,8 +278,8 @@ export function preparedRelease(home, config, env = process.env, verifiedBot) {
     friends: { ...config.friends, muted:policy.friends },
     reply: { ...config.reply, private: i.privateScope !== 'off', privateFriendsOnly: true, groupIds: [], contextOnStart: 0 },
     addressing: { ...config.addressing, clean: table?.bundled ? config.addressing?.clean === true : true },
-    atoriRuntime: { mode: native ? 'owner-private' : 'off', ownerUid: i.ownerUid, botUid: i.botUid,
-      verifiedMode: native ? 'thinking-native-v1' : '', endpoint: base + '/chat/completions',
+    atoriRuntime: { mode: runtimeModel ? 'owner-private' : 'off', ownerUid: i.ownerUid, botUid: i.botUid,
+      verifiedMode: runtimeModel?.verifiedMode || '', endpoint: runtimeModel?.endpoint || '',
       scopedText: { privateChatMode: i.privateScope === 'off' ? 'off' : 'allowed-private', groupStage: true, groupMode: 'allowed-groups' } },
     hippocampusShadow: { ...config.hippocampusShadow, enabled: ownerMemory, dbPath: ownerMemory ? p.hippocampus : '',
       recallEnabled: ownerMemory && config.hippocampusShadow?.recallEnabled !== false,
@@ -320,7 +323,7 @@ export function preparedRelease(home, config, env = process.env, verifiedBot) {
     }
     return images(dataDir).length ? dataDir : (images(packedDir).length ? packedDir : dataDir)
   }
-  return Object.freeze({ marker, settings, profile, names, table, paths:p, cfg, native, rosterPolicy:policy, memory:Object.freeze(memory) })
+  return Object.freeze({ marker, settings, profile, names, table, paths:p, cfg, native, runtimeModel, rosterPolicy:policy, memory:Object.freeze(memory) })
 }
 export function byReleaseEnvironment(plan, env = process.env) {
   if (plan) { for (const k of envKeys) delete env[k]; Object.assign(env, plan.memory) }

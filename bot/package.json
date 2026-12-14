@@ -2,7 +2,7 @@
   "name": "napatri",
   "private": true,
   "type": "module",
-  "version": "0.1.7-rc.5",
+  "version": "0.1.8-rc.1",
   "license": "AGPL-3.0-or-later",
   "description": "NapAtri · 本地 QQ 角色机器人框架",
   "main": "main.mjs",
@@ -10,6 +10,7 @@
     "ui": "node webui.mjs --open",
     "doctor": "node main.mjs --check-install",
     "start": "node main.mjs",
+    "test:runtime-compat": "node --test \"../tools/astrbot-compat/*.test.mjs\"",
     "test": "node --test test/portable-release.test.mjs test/role-tables.test.mjs test/qq-access.test.mjs test/webui-config.test.mjs test/release-feature-host.test.mjs test/portable-media.test.mjs test/portable-qzone.test.mjs test/portable-space.test.mjs test/proactive-v5-runtime.test.mjs test/funasr-asr.test.mjs test/release-offline-repairs.test.mjs test/portable-drawing.test.mjs test/drawing-network-providers.test.mjs test/option-help.test.mjs"
   },
   "engines": {

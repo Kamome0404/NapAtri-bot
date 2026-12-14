@@ -10,6 +10,9 @@ import venv
 from pathlib import Path
 
 VERSION = '4.30.3'
+# The venv redirector starts another interpreter. Keep each console child windowless,
+# without using pythonw (stdout/stderr must still reach component.log).
+NO_WINDOW = subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0
 
 
 def temp_candidates(root):
@@ -77,14 +80,14 @@ def main():
                 raise SystemExit('The existing Python environment is missing; automatic resume never installs packages.')
             venv.EnvBuilder(with_pip=True).create(root / 'python')
         check = 'import importlib.metadata as m; assert m.version("astrbot") == "%s"' % VERSION
-        if subprocess.run([str(python), '-I', '-c', check], capture_output=True).returncode:
+        if subprocess.run([str(python), '-I', '-c', check], capture_output=True, creationflags=NO_WINDOW).returncode:
             if resume:
                 raise SystemExit('The existing host version could not be verified; automatic resume never installs packages.')
             subprocess.run([str(python), '-I', '-m', 'pip', '--isolated', 'install', '--no-cache-dir', '--disable-pip-version-check',
                             '--prefer-binary', '--index-url', index_url, '--constraint', str(here/'windows-python312.lock.txt'),
-                            'astrbot==' + VERSION], check=True, cwd=root)
-            subprocess.run([str(python), '-I', '-m', 'pip', '--isolated', 'check'], check=True, cwd=root)
-        return subprocess.call([str(python), '-I', '-X', 'utf8', str(here / 'host.py')], cwd=root)
+                            'astrbot==' + VERSION], check=True, cwd=root, creationflags=NO_WINDOW)
+            subprocess.run([str(python), '-I', '-m', 'pip', '--isolated', 'check'], check=True, cwd=root, creationflags=NO_WINDOW)
+        return subprocess.call([str(python), '-I', '-X', 'utf8', str(here / 'host.py')], cwd=root, creationflags=NO_WINDOW)
 
 
 if __name__ == '__main__':

@@ -1,11 +1,15 @@
 // Routes mounted by the existing loopback WebUI, not a separate service.
 import { installOperatorSettings, gatewayNeedsToken, gatewayUrl, isRoleId, installCardTable, listInstallCards, modelBase, readInstallCard, releaseBootIssues, replaceJson, writeInstallCard } from './release-runtime.mjs'
 import { draftPersona } from './persona-draft.mjs'
+import { chatOutputTokenField, compatibleAnswerText, isChatModelId, isNativeFlashChat } from './model-api-route.mjs'
 import { renderCard } from './persona-card.mjs'
 import { describeQqProfile, readQqRegistry, saveQqProfile, selectQqProfile } from './qq-access-config.mjs'
 import { chooseLauncherDirectory, detectLaunchers, localLauncherManager } from './qq-launchers.mjs'
 import { createOfficialQrDraft } from './qq-official-enrollment.mjs'
 import { portableModuleView, savePortableMediaSettings, savePortableSpaceSettings } from './release-feature-spec.mjs'
+
+import { createSnowDesk, qqHealth, desktopQQ } from './snow-desk.mjs'
+import { probeSnowLuma, probeNapCat } from './snowluma.mjs'
 
 const BASE = '/api/install'
 // 2026-12-08：界面上的「管理者 QQ」只写 installation.ownerUid，而 autobio / 情绪影子
@@ -43,7 +47,7 @@ export async function directModelRequest(kind, cfg, input = {}, { signal, env = 
   const target = input.baseUrl ? modelBase(input.baseUrl) : fixed
   const model = String(input.model || cfg.llm?.model || '').trim()
   let key = String(input.apiKey || '').trim()
-  if (!target || (kind !== 'models' && !/^[a-zA-Z0-9_.:/-]{1,90}$/u.test(model))) return { ok: false, msg: '模型地址或模型名无效。' }
+  if (!target || (kind !== 'models' && !isChatModelId(model))) return { ok: false, msg: '模型地址或模型名无效。' }
   if (!key && target !== fixed && (keyOf(cfg, env) || !local(target))) return { ok: false, msg: '换地址时请填写该地址的 Key，不会复用已存密钥。' }
   if (target === fixed && !key) key = keyOf(cfg, env)
   if (!key && !local(target)) return { ok: false, msg: '请先填写模型 API Key。' }
@@ -58,8 +62,12 @@ export async function directModelRequest(kind, cfg, input = {}, { signal, env = 
     messages = [{ role: 'system', content: '这是本地角色试写，只生成草稿。不联网查资料、不调用工具、不接触 QQ 或任何聊天历史。\n' + (publicRoleText || renderCard(approvedCard)) },
       { role: 'user', content: input.text.trim() }]
   } else messages = [{ role: 'user', content: '这是模型连接测试，只回复一个字：好。' }]
-  const body = { model, messages, max_tokens: format ? 2400 : preview ? 320 : 16 }
-  if (target === 'https://api.deepseek.com' && /deepseek-(?:flash|v4-pro)/iu.test(model)) body.thinking = { type: 'disabled' }
+  const native = isNativeFlashChat(target, model) || target === 'https://api.deepseek.com' && model === 'deepseek-v4-pro'
+  const tokenField = native || target !== fixed ? 'max_tokens' : chatOutputTokenField(cfg.llm)
+  if (!tokenField) return { ok: false, msg: '模型输出令牌参数配置无效。' }
+  const budget = format ? 2400 : tokenField === 'max_completion_tokens' ? 1024 : preview ? 320 : 16
+  const body = { model, messages, [tokenField]: budget }
+  if (native) body.thinking = { type: 'disabled' }
   const before = Date.now()
   try {
     const headers = { accept: 'application/json', ...(key ? { authorization: 'Bearer ' + key } : {}) }
@@ -69,17 +77,20 @@ export async function directModelRequest(kind, cfg, input = {}, { signal, env = 
     if (!r.ok) { await r.body?.cancel(); return { ok: false, msg: `模型接口 HTTP ${r.status}。` } }
     const j = await smallJson(r), redact = text => key ? text.replaceAll(key, '[已隐藏]') : text
     if (models) {
-      const rows = (Array.isArray(j.data) ? j.data : []).map(x => x?.id).filter(id => typeof id === 'string' && id.length <= 100).slice(0, 150).map(redact)
+      const rows = (Array.isArray(j.data) ? j.data : []).map(x => x?.id).filter(isChatModelId).slice(0, 150).map(redact)
       return { ok: true, models: rows, count: rows.length }
     }
     const m = j.choices?.[0]?.message
-    if (!m || m.tool_calls?.length || typeof m.content !== 'string' || !m.content.trim()) return { ok: false, msg: '模型没有返回可显示的文本。' }
-    return { ok: true, sample: redact(m.content.trim()).slice(0, format ? 12000 : preview ? 1500 : 60), ms: Date.now() - before, model }
+    const sample = compatibleAnswerText(m?.content, 64_000)
+    if (!m || m.tool_calls?.length || m.function_call || m.refusal || !sample) return { ok: false, msg: '模型没有返回可显示的文本。' }
+    return { ok: true, sample: redact(sample).slice(0, format ? 12000 : preview ? 1500 : 60), ms: Date.now() - before, model }
   } catch { return { ok: false, msg: '模型未响应，或者响应格式不受支持。' } }
 }
 
 export function createInstallRoutes({ home, configPath, installed, snapshot, canChange = async () => false,
   probeOneBot = async () => false, qr = createOfficialQrDraft(), launchers = localLauncherManager() } = {}) {
+  const snowDesk=createSnowDesk()
+  let snowChecking = false
   let drafting = false, applying = false, choosingDirectory = false
   const operatorEnv = () => installed ? process.env : { BOT_LLM_API_KEY: process.env.DEEPSEEK_API_KEY || '' }
   function status() {
@@ -87,7 +98,7 @@ export function createInstallRoutes({ home, configPath, installed, snapshot, can
     const current = snapshot(), c = current.cfg, i = c.installation
     const issues = releaseBootIssues(c), qq = readQqRegistry(c)
     return { installed:true,version:current.version,installation:i,gateway:{url:c.napcat?.wsUrl || '',configured:!!c.napcat?.token},
-      qq:{activeId:qq.activeId,profiles:qq.profiles.map(describeQqProfile), launcher:launchers.status(qq.active)},
+      qq:{activeId:qq.activeId,profiles:qq.profiles.map(describeQqProfile), launcher:launchers.status(qq.active),snowManaged:snowDesk.managed()},
       modelReady:!issues.some(item=>item.startsWith('填写模型')),issues,cards:listInstallCards(home) }
   }
   async function update(b, doWrite) {
@@ -115,10 +126,35 @@ export function createInstallRoutes({ home, configPath, installed, snapshot, can
     }
     if (method === 'GET' && action === 'detect') return ok({ launchers:detectLaunchers(home) })
     if (method !== 'POST') return invalid('操作需要明确提交。',405)
+    if(action==='health' && installed)return ok({report:await qqHealth()})
+    if (action.startsWith('snow-desk/')) {
+      if (action==='snow-desk/start' && launchers.occupied?.())return invalid('请先退出本控制台启动的另一个登录器。不会代关 QQ。',409)
+      try {
+        if (!installed || body.version !== snapshot().version) return invalid('配置已更新，请重新读取。',409)
+        if (qr.busy() || applying) return invalid('请先处理当前操作。',409)
+        const prior=action==='snow-desk/poll'?readQqRegistry(snapshot().cfg).profiles.find(p=>p.id===body.editId):null
+        return ok(await snowDesk.handle(action.slice(10),body,prior))
+      } catch(e) {return invalid(e.message)}
+    }
+    if (action === 'snow-check') {
+      if (snowChecking || applying || qr.busy()) return invalid('请等当前检查或保存完成。',409)
+      snowChecking=true
+      try {
+        const current=snapshot()
+        if (body.version !== current.version) return invalid('配置已更新，请重新读取。',409)
+        if (body.profile?.kind !== 'onebot' || body.profile.launcher !== 'snowluma') return invalid('仅可检查 SnowLuma 接入。')
+        // Reuse normal field validation and same-address credential retention, without writing.
+        const {access,id}=saveQqProfile(current.cfg,snowDesk.connection(body))
+        const row=access.profiles.find(p=>p.id===id)
+        const account=await probeSnowLuma(row)
+        return ok({suffix:account.slice(-4)})
+      } catch(e) { return invalid(e.message) }
+      finally { snowChecking=false }
+    }
     if (action === 'pick-folder') {
       if (choosingDirectory) return invalid('本机目录选择窗口已经打开。',409)
       choosingDirectory=true
-      try { return ok({ path:await chooseLauncherDirectory() }) }
+      try { return ok({ path:await chooseLauncherDirectory(body.kind==='snowluma') }) }
       catch(e) { return invalid(e.message) }
       finally { choosingDirectory=false }
     }
@@ -139,12 +175,12 @@ export function createInstallRoutes({ home, configPath, installed, snapshot, can
       const draft = body.enrollment ? qr.credentials(body.enrollment) : null
       if (body.enrollment && (!draft || body.profile?.kind !== 'official')) throw Error('扫码凭据尚未就绪或已过期。')
       if (qr.busy() && !draft) throw Error('请先处理当前扫码任务。')
-      const { access, id } = saveQqProfile(current,{...body.profile,...draft},{activate:body.activate===true})
+      const { access, id } = saveQqProfile(current,{...snowDesk.connection(body),...draft},{activate:body.activate===true})
       const selected = readQqRegistry({qqAccess:access}).profiles.find(row=>row.id===id)
       if (selected.direction === 'reverse' && [current.webui?.uiPort ?? current.webui?.port ?? 3211,current.webui?.apiPort ?? 3210].includes(selected.port)) {
         throw Error('反向端口不能和控制台或控制 API 共用。')
       }
-      return {cfg:{...current,qqAccess:access},applied:id,afterSave:()=>{if (draft) qr.consumed(body.enrollment)}}
+      return {cfg:{...current,qqAccess:access},applied:id,afterSave:()=>{if (draft) qr.consumed(body.enrollment);if(body.snowTicket)snowDesk.consumed(body.snowTicket)}}
     })
     if (action === 'select') return update(body,current=> {
       if (qr.busy()) throw Error('先保存或取消当前扫码。')
@@ -153,23 +189,28 @@ export function createInstallRoutes({ home, configPath, installed, snapshot, can
     const snap = snapshot(), {active} = readQqRegistry(snap.cfg)
     if (body.id !== active.id || body.version !== snap.version || active.kind !== 'onebot') return invalid('仅对当前选中的 OneBot 生效；请刷新后确认。',409)
     if (action === 'reverse-credentials' && active.direction === 'reverse') return ok({ url:describeQqProfile(active).url,token:active.token })
+    if (active.launcher === 'snowluma') return invalid('请在 SnowLuma 自己的面板登录 QQ。',409)
+    if (action==='restart')return invalid('已停用强制重启。可测试当前服务，不会关闭任何 QQ。',409)
+    if (action==='nap-check' && active.launcher==='napcat' && active.direction==='forward'){
+      if(snowChecking || applying || qr.busy())return invalid('请等待上一项操作结束。',409)
+      snowChecking=true
+      try {
+        const account=await probeNapCat(active)
+        if(snapshot().version!==snap.version)return invalid('配置已变化，请重新测试。',409)
+        return ok({suffix:account.slice(-4)})
+      }catch(e){return invalid(e.message)}finally{snowChecking=false}
+    }
     if (action === 'launch' && body.confirmed === true) {
+      if(launchers.status(active).protectedMode)return invalid('此安装仅连接独立的 NapCat 服务，不运行旧脚本。',409)
+      if(snowDesk.managed())return invalid('请先停止本控制台启动的 SnowLuma，不会自动中断连接。',409)
       if (applying || qr.busy()) return invalid('已有接入操作在进行。',409)
       applying=true
       try {
         if (await probeOneBot(active)) return ok({ status:launchers.status(active),stage:'already_connected',msg:'当前账号已经连通，未重复启动。' })
+        await desktopQQ()
+        if(snapshot().version!==snap.version || snowDesk.managed())return invalid('环境已改变，请刷新。',409)
         const launch = await launchers.start(active)
-        return ok({ status:launch,stage:'launcher_started',msg:(launch.quickLogin?'已拉起登录器（用保存的登录态免扫码）。':'已拉起登录器。')+'账号在线以连接核验为准。' })
-      } catch(e) { return invalid(e.message) }
-      finally { applying=false }
-    }
-    if (action === 'restart' && body.confirmed === true) {
-      if (active.launcher !== 'napcat') return invalid('只有本机 NapCat 接入支持这个重启按钮。',409)
-      if (applying || qr.busy()) return invalid('已有接入操作在进行。',409)
-      applying=true
-      try {
-        const status = await launchers.restart(active)
-        return ok({ status,stage:'restarted',msg:'已重启 NapCat；有保存的登录态会自动登录，否则会生成新二维码。' })
+        return ok({status:launch,stage:'launcher_started',msg:'已启动登录器，账号是否在线以连接核验为准。'})
       } catch(e) { return invalid(e.message) }
       finally { applying=false }
     }

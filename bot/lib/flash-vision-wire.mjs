@@ -1,12 +1,11 @@
-// Bounded QQ image read and the existing, fixed DeepSeek multimodal route.
-// No file uploads, arbitrary paths, caller-selected endpoints, tools or sends.
+// Bounded QQ image reads and the operator's configured multimodal model.
+// No arbitrary image URLs, local paths, model-selected endpoints, tools or sends.
 import { open, realpath, unlink } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { outputTokenBudget } from './model-token-budget.mjs'
-
-const URL = 'https://api.deepseek.com/chat/completions'
-const MODEL = 'deepseek-flash'
+import { capabilityModelRoute, compatibleAnswerText, isChatModelId, isJsonContentType, isLoopbackUrl,
+  RUNTIME_NATIVE_THINKING } from './model-api-route.mjs'
 const QQ_CDN = new Set(['multimedia.nt.qq.com.cn', 'gchat.qpic.cn', 'c2cpicdw.qpic.cn', 'q.qlogo.cn', 'gxh.vip.qq.com'])
 const QQ_IMAGE_FILE = /^[a-f0-9]{32}(?:\.(?:image|jpe?g|png|gif|webp))?$/iu
 const IMAGE_BYTES = 8 * 1024 * 1024
@@ -69,12 +68,35 @@ async function holdLocalPicture(cacheDir, bytes, ext) {
   return release
 }
 
-export function createFlashVisionWire({ route, getImage, cacheDir, fetchImpl = fetch } = {}) {
-  const available = () => {
-    const live = route?.()
-    return live?.baseUrl?.replace(/\/$/u, '') === 'https://api.deepseek.com' && live.model === MODEL &&
-      typeof live.key === 'string' && /^[\x21-\x7e]{1,4096}$/u.test(live.key)
+// Translate the existing image turn to standard image_url. Raw provider URLs
+// and local files are forbidden here; only bytes already read through QQ may
+// enter a model request, with the original byte and slot bounds.
+function compatibleMessages(messages) {
+  if (!Array.isArray(messages) || messages.length !== 2 || messages[0]?.role !== 'system' || messages[1]?.role !== 'user' ||
+      typeof messages[0].content !== 'string') return null
+  const user = messages[1].content
+  if (typeof user === 'string') return messages
+  if (!Array.isArray(user) || !user.length || user.length > 8) return null
+  let count = 0
+  const content = []
+  for (const part of user) {
+    if (part?.type === 'text' && typeof part.text === 'string') content.push({ type: 'text', text: part.text })
+    else if (part?.type === 'image_url') {
+      const url = part.image_url?.url
+      if (++count > 4 || typeof url !== 'string' || url.length > Math.ceil(IMAGE_BYTES * 4 / 3) + 64 ||
+          !/^data:image\/(?:png|jpeg|gif|webp);base64,[A-Za-z0-9+/]+={0,2}$/u.test(url)) return null
+      content.push({ type: 'image_url', image_url: { url } }) // `original` is a Flash-only detail value.
+    } else return null
   }
+  return count ? [messages[0], { role: 'user', content }] : null
+}
+
+export function createFlashVisionWire({ route, getImage, cacheDir, fetchImpl = fetch } = {}) {
+  const selected = () => {
+    const live = route?.()
+    return live ? capabilityModelRoute({ ...live, apiKey: live.key ?? live.apiKey }, 'visionApi') : null
+  }
+  const available = () => !!selected()
   async function readImage(image, current, signal) {
     if (!current() || signal.aborted || !available()) return null
     const download = async candidate => {
@@ -98,25 +120,40 @@ export function createFlashVisionWire({ route, getImage, cacheDir, fetchImpl = f
     } catch { return null }
   }
   async function complete(messages, tokens, current, signal) {
-    if (!current() || signal.aborted || !available()) return null
-    const { key } = route()
-    const r = await fetchImpl(URL, { method: 'POST', redirect: 'error', signal,
-      headers: { authorization: `Bearer ${key}`, 'content-type': 'application/json' },
-      body: JSON.stringify({ model: MODEL, messages, response_format: { type: 'json_object' },
-        stream: false, thinking: { type: 'disabled' }, max_tokens: outputTokenBudget(tokens) }) })
-    if (r?.headers?.get('content-type')?.split(';', 1)[0]?.trim().toLowerCase() !== 'application/json') {
-      try { await r?.body?.cancel() } catch {}
-      return null
-    }
-    const bytes = await bytesFromResponse(r, RESPONSE_BYTES, signal)
-    if (!bytes || !current() || signal.aborted) return null
-    const parsed = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes))
-    const choice = Array.isArray(parsed?.choices) && parsed.choices.length === 1 ? parsed.choices[0] : null
-    const m = choice?.message
-    if (!(parsed.model === MODEL || /^DeepSeek-V4\.1-Flash(?:-\d{4})?$/iu.test(parsed.model || '')) || choice?.finish_reason !== 'stop' ||
-        m?.role !== 'assistant' || m.refusal || m.tool_calls?.length || m.function_call || m.server_tool_calls?.length ||
-        typeof m.content !== 'string' || m.content.length > 3_000) return null
-    return m.content
+    const fixed = selected()
+    if (!current() || signal.aborted || !fixed) return null
+    const { endpoint, model, key, verifiedMode, maxTokenField = 'max_tokens' } = fixed
+    const native = verifiedMode === RUNTIME_NATIVE_THINKING
+    const rows = native ? messages : compatibleMessages(messages)
+    if (!rows) return null
+    try {
+      const auth = key === 'local' && !native && isLoopbackUrl(new URL(endpoint)) ? {} : { authorization: `Bearer ${key}` }
+      const r = await fetchImpl(endpoint, { method: 'POST', redirect: 'error', signal,
+        headers: { ...auth, 'content-type': 'application/json' },
+        body: JSON.stringify({ model, messages: rows, stream: false, [maxTokenField]: outputTokenBudget(tokens),
+          ...(native ? { response_format: { type: 'json_object' }, thinking: { type: 'disabled' } } : {}) }) })
+      const mime = r?.headers?.get('content-type')
+      if (native ? mime?.split(';', 1)[0]?.trim().toLowerCase() !== 'application/json' : !isJsonContentType(mime)) {
+        try { await r?.body?.cancel() } catch {}
+        return null
+      }
+      const bytes = await bytesFromResponse(r, RESPONSE_BYTES, signal)
+      if (!bytes || !current() || signal.aborted) return null
+      const parsed = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes))
+      const choice = Array.isArray(parsed?.choices) && parsed.choices.length === 1 ? parsed.choices[0] : null
+      const m = choice?.message
+      const echoOk = native ? parsed?.model === model || /^DeepSeek-V4\.1-Flash(?:-\d{4})?$/iu.test(parsed?.model || '') :
+        parsed?.model == null || isChatModelId(parsed.model)
+      if (!echoOk || !choice || !(choice.finish_reason === 'stop' || !native && choice.finish_reason === 'end_turn') ||
+          m?.role !== 'assistant' || m.refusal || m.function_call != null || parsed?.error != null ||
+          [m.tool_calls, m.server_tool_calls].some(calls => calls != null && (!Array.isArray(calls) || calls.length))) return null
+      if (native) return typeof m.content === 'string' && m.content.length <= 3_000 ? m.content : null
+      const answer = compatibleAnswerText(m.content, 12_000)
+      if (!answer || key !== 'local' && answer.includes(key)) return null
+      // Some text-mode image APIs wrap the requested JSON in Markdown.
+      const fenced = /^```(?:json)?\s*\n([\s\S]*?)\n```$/iu.exec(answer)
+      return fenced ? fenced[1].trim() : answer
+    } catch { return null }
   }
   return Object.freeze({ available, readImage, complete, hold: (bytes, ext) => holdLocalPicture(cacheDir, bytes, ext) })
 }

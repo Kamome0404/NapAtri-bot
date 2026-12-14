@@ -13,10 +13,12 @@ import { createHash, createHmac, randomBytes, randomUUID } from 'node:crypto'
 import { sourceOf as diarySourceOf } from './lib/diarysource.mjs'
 import { createInstallRoutes, directModelRequest } from './lib/install-web.mjs'
 import { initInstall, installationKey, installStatePaths, modelBase, preparedRelease, releaseBootIssues, releaseMarker } from './lib/release-runtime.mjs'
+import { capabilityCredentialAddressChanged } from './lib/model-api-route.mjs'
 // 2026-12-05 诊断：与 main.mjs 共用 bot/data/boot-diagnostics.log
 import { diag } from './lib/boot-diag.mjs'
 import { readNapcatIdentity } from './lib/release-roster.mjs'
 import { readQqRegistry } from './lib/qq-access-config.mjs'
+import { inspectLauncher } from './lib/qq-launchers.mjs'
 import { ensureNapCatOneBot } from './lib/napcat-onebot.mjs'
 import { portableFeatureRoute, portableFeatureStamp } from './lib/release-feature-spec.mjs'
 import { astrBotViewRequestKind, createAstrBotBridge } from './lib/portable-astrbot.mjs'
@@ -45,6 +47,7 @@ const napcatShell = () => {
     const c = readJSON(CFG)
     const list = Array.isArray(c?.qqAccess?.profiles) ? c.qqAccess.profiles : []
     const row = list.find(x => x.id === c?.qqAccess?.activeId) || list[0]
+    if (row?.launcher !== 'napcat') return ''
     const dir = String(row?.launcherPath || '').trim()
     if (dir && existsSync(dir)) return dir
   } catch {}
@@ -103,6 +106,9 @@ async function livePaths() {
   return installStatePaths(HERE,{...cfg.installation,botUid:st.install.botUid})
 }
 const ASSETS = new Map([
+  ['/assets/coast.css', ['coast.css', 'text/css; charset=utf-8']],
+  ['/assets/coast.js', ['coast.js', 'text/javascript; charset=utf-8']],
+  ...['bench','night','tabs','objects','whale0','whale1'].map(id => [`/assets/coast-${id}.png`, [`coast-${id}.png`, 'image/png']]),
   ['/assets/atri-rest.webp', ['atri-rest.webp', 'image/webp']],
   ['/assets/atri-rest-poster.webp', ['atri-rest-poster.webp', 'image/webp']],
   ['/assets/napatri-hero.gif', ['napatri-hero.gif', 'image/gif']],
@@ -232,6 +238,8 @@ async function ensureNapCatForward() {
     return { ok: true, changed: false }
   }
   try {
+    // An independent service owns its configuration. Never edit it from a saved legacy path.
+    if(inspectLauncher('napcat',active.launcherPath)?.entry!=='NapCatQQ-Desktop.exe')return {ok:true,changed:false}
     const result = await ensureNapCatOneBot({ launcherPath: active.launcherPath, wsUrl: active.wsUrl, expectedBot: active.expectedBot, token: active.token })
     if (result.changed) diag('napcat onebot auto-fix', { ok: result.ok, account: result.account, msg: result.msg })
     return result
@@ -328,6 +336,9 @@ function planConfigWrite(body, current, options = {}) {
     if (Object.hasOwn(patch, key) && !object(patch[key])) return { code: 400, ok: false, msg: key + ' 必须是对象。' }
   }
   const next = deepMerge(current.cfg, patch)
+  if (capabilityCredentialAddressChanged(current.cfg.llm, next.llm)) {
+    return { code: 400, ok: false, msg: '更换工具或看图的地址时，请在本机配置文件中同时更换该地址的 Key。不会复用原密钥。' }
+  }
   const secrets = secretEntries(next)
   for (const [key, value] of secretEntries(current.cfg)) {
     if (key !== '["llm","apiKey"]' && secrets.get(key) !== value) return { code: 400, ok: false, msg: '保存会覆盖受保护凭据，已取消。' }
@@ -781,6 +792,10 @@ const server = createServer(async (req, res) => {
       return json(res,200,result)
     }
     if (p.startsWith('/api/features/')) return await proxyInstalledFeature(req,res,u)
+    if (p.startsWith('/api/install/qq/snow-desk/') || ['/api/install/qq/health','/api/install/qq/nap-check'].includes(p)) {
+      res.setHeader('Cache-Control','no-store')
+      if(req.method!=='POST'|| !allowedOrigins.has(origin) || !/^application\/json(?:;|$)/i.test(req.headers['content-type']||''))return json(res,403,{ok:false,msg:'请从本机接入页操作。'})
+    }
     if (p === '/api/install' || p.startsWith('/api/install/')) {
       const controller = new AbortController()
       const abort = () => controller.abort()
@@ -1362,7 +1377,7 @@ function portablePage(withIntro = false) {
     .replace('srcset="/assets/atri-rest-poster.webp"', 'srcset="/assets/napatri-hero-still.png"')
     .replace('src="/assets/atri-rest.webp" alt="" width="384" height="216"', 'src="/assets/napatri-hero.gif" alt="" width="720" height="720"')
     .replace('语音合成与 RVC 翻唱','可选外部识图与 OCR')
-    .replace('</head>', '<link rel="stylesheet" href="/assets/option-help.css?v=atri-astrbot4"><script defer src="/assets/operation-feedback.js"></script><script defer src="/assets/astrbot-console.js"></script><script defer src="/assets/option-help-copy.js"></script><script defer src="/assets/option-help.js"></script></head>')
+    .replace('</head>', '<link rel="stylesheet" href="/assets/option-help.css?v=atri-astrbot4"><link rel="stylesheet" href="/assets/coast.css?v=5"><script defer src="/assets/operation-feedback.js"></script><script defer src="/assets/astrbot-console.js"></script><script defer src="/assets/option-help-copy.js"></script><script defer src="/assets/option-help.js"></script><script defer src="/assets/coast.js?v=5"></script></head>')
   if (!withIntro) return page
   return page
     .replace('</head>', '<link rel="preload" as="image" href="/assets/napatri-intro-poses.webp" fetchpriority="high" media="(prefers-reduced-motion: no-preference)"></head>')
@@ -1541,6 +1556,7 @@ const PAGE = String.raw`<!doctype html>
 <div class="app">
   <aside class="sidebar">
     <a class="brand" data-go="overview" href="#overview"><span class="brand-mark" aria-hidden="true"><img src="/assets/napatri-mark.png" alt="" width="128" height="128"></span><span><strong>NapAtri</strong><small>机器人控制台</small></span></a>
+    <button type="button" id="coast-find" data-portable-only hidden aria-haspopup="dialog" aria-keyshortcuts="Control+k Meta+k"><svg aria-hidden="true" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2"><circle cx="10.5" cy="10.5" r="7"/><path d="M16 16l5 5"/></svg>查找页面<kbd>Ctrl K</kbd></button>
     <nav aria-label="主导航">
       <div class="side-label">工作台</div>
       <a class="nav-link" data-area-link="runtime" data-go="overview" href="#overview" data-current aria-current="page"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12h4l2.5-6 4 12L16 12h5"/><rect x="2.5" y="3.5" width="19" height="17" rx="3"/></svg><span>运行状态</span></a>
@@ -1573,24 +1589,25 @@ const PAGE = String.raw`<!doctype html>
       <nav class="subnav" id="subnav" aria-label="当前分区导航" hidden></nav>
   <section class="pane" id="tab-overview" data-area="runtime" data-label="总览" data-desc="">
     <div class="hero">
-      <div class="hero-copy"><span class="eyebrow">LOCAL WORKSPACE</span><h1>NapAtri 控制台</h1><p>查看机器人在跑什么，找到要用的功能，再决定是否操作。</p>
+      <div class="hero-copy"><span class="eyebrow">LOCAL WORKSPACE</span><h1>NapAtri 控制台</h1><p>群里，给她留个位置。</p>
         <div class="row"><a class="act" data-go="runtime" href="#runtime">查看运行状态</a><a class="ghost" data-go="diary" href="#diary">翻翻日记</a></div>
       </div>
+      <div class="coast-scene" data-portable-only aria-hidden="true"><span class="coast-plush"></span></div>
       <picture class="hero-art" aria-hidden="true"><source media="(prefers-reduced-motion: reduce)" srcset="/assets/atri-rest-poster.webp"><img src="/assets/atri-rest.webp" alt="" width="384" height="216" decoding="async" fetchpriority="low"></picture>
     </div>
     <div class="metrics" aria-label="运行摘要">
       <div class="metric"><span>机器人控制 API</span><strong id="metric-control">查询中</strong><small>本机机器人后台</small></div>
-      <div class="metric"><span>QQ / NapCat</span><strong id="metric-qq">查询中</strong><small id="metric-account">正在检查连接</small></div>
+      <div class="metric"><span>QQ 接入</span><strong id="metric-qq">查询中</strong><small id="metric-account">正在检查连接</small></div>
       <div class="metric"><span>群聊 Runtime</span><strong id="metric-runtime">查询中</strong><small>以当前实例回报为准</small></div>
       <div class="metric"><span>当前聊天模型</span><strong id="metric-model">—</strong><small id="metric-version">正在核对进程版本</small></div>
     </div>
-    <article class="card" data-portable-only id="setup-home"><div class="row"><b>首次使用</b><button type="button" class="ghost" id="nap-first-help">第一次装？</button><a data-go="kit" href="#kit" class="ghost">填写 QQ 接入</a><a data-go="config" href="#config" class="ghost">配置模型</a><a data-go="roles" href="#roles" class="ghost">选择或创建角色</a></div><div id="setup-home-state" class="muted">正在检查配置…</div></article>
-    <div class="hub-label"><h2>功能入口</h2><span class="muted">选项旁的「详情」只解释，不会执行</span></div>
+    <article class="card" data-portable-only id="setup-home"><div class="row"><b>首次使用</b><button type="button" class="ghost" id="nap-first-help">第一次装？</button><a data-go="kit" href="#kit" class="ghost">填写 QQ 接入</a><a data-go="config" href="#config" class="ghost">配置模型</a><a data-go="roles" href="#roles" class="ghost">选择或创建角色</a></div><div id="setup-home-state" role="status" class="muted">正在检查配置…</div></article>
+    <div class="hub-label"><h2>功能入口</h2><span class="muted">点击「?」查看说明，不会执行操作</span></div>
     <div class="hub">
         <a class="hub-card" data-go="runtime" href="#runtime"><strong class="hub-link">运行状态<span aria-hidden="true">↗</span></strong><small>进程心跳、QQ 连接、对话链路与当前加载的能力</small></a>
         <a class="hub-card" data-go="permissions" href="#permissions"><strong class="hub-link">权限<span aria-hidden="true">↗</span></strong><small>主动行为授权、记忆总闸、会话范围与静音</small></a>
         <a class="hub-card" data-go="persona" href="#persona"><strong class="hub-link">人设<span aria-hidden="true">↗</span></strong><small>人设表、角色资料与本地试聊</small></a>
-        <a class="hub-card" data-go="kit" href="#kit"><strong class="hub-link">连接器<span aria-hidden="true">↗</span></strong><small>QQ / NapCat 接入、模型接口、视觉与语音</small></a>
+        <a class="hub-card" data-go="kit" href="#kit"><strong class="hub-link">连接器<span aria-hidden="true">↗</span></strong><small>QQ 接入、模型接口、视觉与语音</small></a>
         <a class="hub-card" data-go="logs" href="#logs"><strong class="hub-link">日志<span aria-hidden="true">↗</span></strong><small>实时日志、回执诊断与错误行</small></a>
         <a class="hub-card" data-go="diary" href="#diary"><strong class="hub-link">独立空间<span aria-hidden="true">↗</span></strong><small>日记、时间线、自主活动、记忆与她的本机空间</small></a>
     </div>
@@ -2031,8 +2048,15 @@ const PAGE = String.raw`<!doctype html>
       <div class="row"><select id="qq-saved" aria-label="已保存的接入配置" style="max-width:25rem" onchange="loadQqEditor()"></select>
         <button class="act" type="button" id="qq-select" onclick="chooseQqConnection()" disabled>设为当前接入</button>
         <button class="ghost" type="button" onclick="newQqProfile('official')">添加 QQ 官方机器人</button>
-        <button class="ghost" type="button" onclick="newQqProfile('onebot')">添加 NapCat / LLOneBot</button></div>
+        <button class="ghost" type="button" onclick="newQqProfile('onebot')">添加 NapCat / LLOneBot</button>
+        <button class="ghost" id="qq-new-snow" type="button" onclick="newQqProfile('snowluma')">添加 SnowLuma</button></div>
       <p class="note">切换或修改随时可保存，重启机器人后生效，不强关你的 QQ。官方应用的 OpenID 与 OneBot 的个人账号、群好友和记忆互不继承。</p>
+      <div id="desktop-check" data-state="pending">
+        <div class="desk-top"><details id="desk-info"><summary id="desk-summary" role="status">正在检查桌面 QQ…</summary><div id="desk-detail"></div><a id="desk-official" href="https://im.qq.com/pcqq/" target="_blank" rel="noopener noreferrer" hidden>腾讯 QQ 官网 ↗</a></details>
+        <button type="button" class="ghost" id="desk-again" onclick="checkDesktop(true)">重新检查</button></div>
+        <div id="desk-switch" hidden></div>
+        <div id="desk-nap" hidden><button type="button" class="ghost" id="nap-test" onclick="testNapService()">测试 NapCat 连接</button><span id="nap-test-note" role="status"></span></div>
+      </div>
       <fieldset class="field-set" id="qq-editor" disabled><div class="fields">
         <label class="field"><span>接入名称</span><input id="qq-label" maxlength="50"></label>
         <label class="field"><span>接入类型</span><select id="qq-kind" onchange="renderQqEditor()"><option value="onebot">OneBot v11</option><option value="official">QQ 官方机器人（出站 WebSocket）</option></select></label>
@@ -2043,15 +2067,27 @@ const PAGE = String.raw`<!doctype html>
       </div><div class="row"><button class="ghost" type="button" onclick="startQqQr()" id="qq-qr-start">扫码绑定官方机器人</button><button class="ghost" type="button" onclick="cancelQqQr()" id="qq-qr-cancel" hidden>取消扫码</button><span id="qq-qr-state" role="status" class="muted"></span></div>
       <img id="qq-qr-image" alt="QQ 官方绑定二维码" width="170" height="170" hidden>
       <p class="muted">扫码需要本机可选组件；也可以用已创建应用的 AppID / AppSecret，不需要 NapCat。</p></div>
-      <div id="qq-onebot-fields"><div class="fields">
+      <div id="qq-onebot-fields">
+        <div id="snow-card" hidden>
+          <div class="row snow-title"><strong>SnowLuma</strong><span class="muted" id="snow-badge">选择安装位置</span></div>
+          <div class="row snow-path"><input aria-label="SnowLuma 安装目录" id="snow-dir" placeholder="选择已解压的 SnowLuma 文件夹" autocomplete="off" maxlength="520"><button type="button" class="ghost" id="snow-browse" onclick="snowBrowse()">浏览目录</button></div>
+          <label class="field" id="snow-pass-box" hidden><span>设置 SnowLuma 管理密码 · 仅首次</span><input type="password" id="snow-pass" placeholder="大小写字母和数字，至少 10 位" maxlength="128" autocomplete="new-password"></label>
+          <div class="row snow-actions"><button type="button" class="ghost" id="snow-start" disabled onclick="snowAct('start')">启动 SnowLuma</button><button type="button" class="ghost" id="snow-qq" disabled onclick="snowAct('qq')">打开桌面 QQ</button><a class="ghost" id="snow-panel" target="_blank" rel="noopener noreferrer" hidden>打开接入面板 ↗</a><button type="button" class="ghost" id="snow-watch" disabled onclick="snowAct('watch')">识别账号</button><button type="button" class="ghost" id="snow-stop" hidden onclick="snowAct('stop')">停止服务</button></div>
+          <p id="snow-note" class="muted" role="status"></p><div class="row" id="snow-list" hidden></div>
+          <small class="muted">扫码请在桌面 QQ 完成。首次进入接入面板，在「访问令牌」处填管理密码，确认协议后选择要接入的 QQ。</small>
+          <details id="snow-advanced"><summary>手动接入与连接测试</summary>
+          <div class="row"><input id="snow-file" type="file" accept=".json" hidden onchange="importSnowFile(this)"><button type="button" class="ghost" id="snow-import" onclick="document.getElementById('snow-file').click()">导入账号配置</button>
+          <button type="button" class="ghost" id="snow-check" onclick="checkSnowConnection()">测试连接</button><span id="snow-result" role="status" class="muted"></span></div>
+          <small class="muted">可选择 config 里的 onebot_账号.json，或填写下方地址和令牌。若 3001 被占用，请先在协议端更换端口。</small></details>
+        </div><div class="fields">
         <label class="field"><span>连接方向</span><select id="qq-direction" onchange="renderQqEditor()"><option value="forward">正向 · 亚托莉连接协议端</option><option value="reverse">反向 · 协议端连接亚托莉</option></select></label>
         <label class="field"><span>固定机器人 QQ（可选）</span><input id="qq-expected-bot" inputmode="numeric" maxlength="20" placeholder="留空识别登录账号"></label>
         <label class="field" id="qq-forward-url"><span>OneBot 正向地址</span><input id="qq-ws-url" placeholder="ws://127.0.0.1:3001"></label>
         <label class="field" id="qq-forward-token"><span>OneBot 正向令牌</span><input id="qq-token" type="password" autocomplete="new-password"></label>
         <label class="field" id="qq-reverse-port" hidden><span>本机反向端口 · 默认 3212</span><input id="qq-port" type="number" min="1024" max="65535" value="3212"></label>
-        <label class="field"><span>登录器</span><select id="qq-launcher" onchange="renderQqEditor()"><option value="napcat">NapCat</option><option value="llonebot">LLOneBot / LuckyLillia</option><option value="external">外部协议端（不拉起）</option></select></label>
+        <label class="field"><span>登录器</span><select id="qq-launcher" onchange="renderQqEditor()"><option value="napcat">NapCat</option><option value="snowluma">SnowLuma</option><option value="llonebot">LLOneBot / LuckyLillia</option><option value="external">外部协议端（不拉起）</option></select></label>
         <label class="field field-wide" id="qq-launcher-dir"><span>可信本机安装目录（可选）</span><input id="qq-launcher-path" placeholder="选择已安装的登录器目录"></label>
-      </div><div class="row"><button type="button" class="ghost" onclick="detectQqLauncher()">查找本机已安装登录器</button><button type="button" class="ghost" id="qq-pick" onclick="pickQqFolder()">浏览目录</button></div><div class="row" id="qq-found"></div></div>
+      </div><div class="row" id="qq-find-launcher"><button type="button" class="ghost" onclick="detectQqLauncher()">查找本机已安装登录器</button><button type="button" class="ghost" id="qq-pick" onclick="pickQqFolder()">浏览目录</button></div><div class="row" id="qq-found"></div></div>
       <div class="row"><button type="button" class="ghost" id="qq-save-only" onclick="saveQqConnection(false)">仅保存配置</button><button type="button" class="act" id="qq-save-current" onclick="saveQqConnection(true)">保存并设为当前</button></div></fieldset>
       <p class="role-status" id="qq-edit-result" role="status"></p>
     </article>
@@ -2080,12 +2116,12 @@ const PAGE = String.raw`<!doctype html>
     </article>
     <article class="card" id="napcat-panel">
       <h2>NapCat 登录与日志 <span class="muted" id="napcat-status">待读取</span></h2>
-      <p class="muted">这里显示当前接入目录下 NapCat 的二维码与运行日志（不读取聊天内容）。首次登录后如果 3001 没开，点「连接机器人」会自动补上 OneBot WebSocket 服务。</p>
+      <p class="muted">这里显示当前接入目录下 NapCat 的二维码与运行日志（不读取聊天内容）。独立服务请先启用 OneBot，再点「测试 NapCat 连接」。</p>
       <div id="napcat-qr-box" hidden>
         <img id="napcat-qr" alt="NapCat 登录二维码" style="width:200px;image-rendering:pixelated;background:#fff;padding:6px;border:1px solid var(--line);border-radius:8px">
         <p class="muted" id="napcat-qr-tip">用手机 QQ 扫码登录</p>
       </div>
-      <div class="row"><button type="button" class="ghost" onclick="refreshNapcat()">刷新二维码与日志</button><button type="button" class="ghost" id="napcat-restart" onclick="restartNapcat()">重启 NapCat</button></div>
+      <div class="row"><button type="button" class="ghost" onclick="refreshNapcat()">刷新二维码与日志</button></div>
       <p class="muted">重启会退出当前 NapCat 登录并生成新二维码，需要重新扫码；不会关闭普通 QQ。</p>
       <pre id="napcat-log" aria-label="NapCat 日志" style="max-height:280px;overflow:auto;font-size:12px;line-height:1.55;background:#f7f9f7;border:1px solid var(--line);padding:8px;border-radius:8px;white-space:pre-wrap;margin:8px 0 0"></pre>
     </article>
@@ -2203,7 +2239,7 @@ const PAGE = String.raw`<!doctype html>
   </section>
 
   <!-- 群管 -->
-  <section class="pane" id="tab-groups" data-area="permissions" data-label="群聊" data-desc="读取 NapCat 群列表、原许可范围及静音状态。" hidden>
+  <section class="pane" id="tab-groups" data-area="permissions" data-label="群聊" data-desc="读取当前 OneBot 群列表、原许可范围及静音状态。" hidden>
     <div class="card">
       <h2>群聊管理 <span class="muted">（同步、回复、静音分别管理）</span></h2>
       <div class="row">
@@ -2228,7 +2264,7 @@ const PAGE = String.raw`<!doctype html>
   </section>
 
   <!-- 好友 -->
-  <section class="pane" id="tab-friends" data-area="permissions" data-label="好友" data-desc="读取 NapCat 好友列表与私聊静音状态。" hidden>
+  <section class="pane" id="tab-friends" data-area="permissions" data-label="好友" data-desc="读取当前 OneBot 好友列表与私聊静音状态。" hidden>
     <div class="card">
       <h2>好友管理 <span class="muted">（拉黑 = 她不理这个人）</span></h2>
       <div class="row">
@@ -2555,6 +2591,7 @@ function revealPane(name, focus, moving){
   placeLaneSelection(area, moving)
   $('#crumb').textContent = home ? '总览' : areas.get(area).textContent.trim()
   $('#page-head').hidden = home
+  $('#page-head').dataset.area = area
   $('#page-area').textContent = areas.get(area).textContent.trim()
   $('#page-title').textContent = pane.dataset.label
   $('#page-desc').textContent = pane.dataset.desc
@@ -2600,12 +2637,13 @@ function enterPane(name){
   if (first && firstLoads[name]) firstLoads[name]()
   if (name === 'chains' || name === 'config' || name === 'permissions') loadCfg()
   if (name === 'permissions') { loadPermissions(); if (PORTABLE_UI) updateReleaseFeatures(); loadSceneGrant() }
-  if (name === 'kit') refreshNapcat()
+  if (name === 'kit' && qqCurrent()?.launcher==='napcat') refreshNapcat()
   if (name === 'roles' || (PORTABLE_UI && ['overview','kit'].includes(name))) readInstall(first)
   if (name === 'logs') pullLogs()
   if (name !== 'chain-logs') stopChainScroll()
   if (name !== 'napcat-log') stopNapcatScroll()
   if (name === 'chain-logs') { pullLogs(); startChainScroll() }
+  if (name === 'kit' && document.body.dataset.edition==='portable')void checkDesktop()
   if (name === 'napcat-log') startNapcatScroll()
   if (PORTABLE_UI) window.NapAtriFull?.enter[name]?.()
   if (name==='plugins') window.NapAtriAstrBot?.enter()
@@ -3383,7 +3421,8 @@ async function checkLauncherNotice(){
   try {
     const r = await get('/api/install', 8000)
     const launcher = r?.qq?.launcher
-    if (!r.ok || !launcher?.available) return
+    if (!r.ok) return
+    if (!launcher?.available) return noticeResolve('launcher')
     if (launcher.running) noticeResolve('launcher')
     else notifyOnce('launcher', 'warn', 'NapCat 登录器没有在运行（' + (launcher.entry || 'NapCat') + '）。到「连接器 → QQ 接入」启动登录器。')
   } catch {}
@@ -3644,6 +3683,8 @@ function showGateway(r){
   $('#llm-key').placeholder = r.secrets.llmKey ? '已配置 · 留空保留' : '尚未配置 · 请输入'
   let ws = '未配置'
   try { ws = new URL(r.cfg.napcat?.wsUrl).origin } catch {}
+  const selected=qqCurrent()
+  if (selected?.launcher==='snowluma') return kvList('#gateway-info', [['SnowLuma 地址',selected.url],['OneBot 凭据',selected.configured?'已配置':'未配置'],['本地控制凭据',r.secrets.controlToken?'已配置':'未配置']])
   kvList('#gateway-info', [['NapCat 地址',ws],['NapCat 凭据',r.secrets.napcatToken ? '已配置' : '未配置'],['本地控制凭据',r.secrets.controlToken ? '已配置' : '未配置']])
 }
 function loadCfg(force = false){
@@ -3914,26 +3955,6 @@ async function refreshNapcat(){
   } catch (e) { st.textContent = '读取失败：' + e.message }
 }
 
-async function restartNapcat(){
-  const st = $('#napcat-status'), button = $('#napcat-restart')
-  const p = qqCurrent?.()
-  if (!p || p.launcher !== 'napcat') return toast('当前接入不是本机 NapCat，不能在这里重启。')
-  if (!await confirmAction('重启 NapCat？\n\n会退出当前 NapCat 登录；有保存的登录态会自动登录，否则生成新二维码。不会关闭普通 QQ。')) return
-  if (button) button.disabled = true
-  if (st) st.textContent = '正在重启 NapCat，等待新二维码…'
-  try {
-    const r = await send(qqApi + 'restart', { id: p.id, version: installView.version, confirmed: true }, 45000)
-    if (!r.ok) throw Error(reason(r))
-    const box = $('#napcat-qr-box'); if (box) box.hidden = true
-    const img = $('#napcat-qr'); if (img) img.removeAttribute('src')
-    await new Promise(resolve => setTimeout(resolve, 3500))
-    await refreshNapcat()
-    if (st) st.textContent = 'NapCat 已重启；若没自动登录，等新二维码出现后重新扫码。'
-  } catch (e) {
-    if (st) st.textContent = '重启 NapCat 失败：' + e.message
-  } finally { if (button) button.disabled = false }
-}
-
 function chainScrollLabel(){ const b = $('#chain-log-scroll'); if (b) b.textContent = chainScrollPaused ? '继续滚动' : '暂停滚动' }
 function scrollChainLogs(){ if (chainScrollPaused) return; for (const id of ['runtime-logs','legacy-logs']) { const b = $('#' + id); if (b) b.scrollTop = b.scrollHeight } }
 function stopChainScroll(){ if (chainScrollTimer !== null) { clearInterval(chainScrollTimer); chainScrollTimer = null } }
@@ -4023,7 +4044,7 @@ function setupView(r, fillInputs = false){
 function readInstall(repopulate = false){
   return installPending ??= (async () => {
     try { const r = await get('/api/install'); if (!r.ok) throw Error(reason(r)); setupView(r, repopulate); return r }
-    catch(e) { $('#kit-message').textContent = '安装信息读取失败：' + e.message; $('#rp-save').textContent = '角色库读取失败。' }
+    catch(e) { $('#setup-home-state').textContent = '未能读取配置，请到「QQ 接入」检查安装信息。'; $('#kit-message').textContent = '安装信息读取失败：' + e.message; $('#rp-save').textContent = '角色库读取失败。' }
   })().finally(() => { installPending = null })
 }
 async function readRoleFile(input){
@@ -4163,8 +4184,49 @@ async function applySelectedRole(){
 }
 let qqEditId = '', qqRunBusy = false, qqSaveBusy = false, qqDraft = null, qqPoll = null
 const qqCurrent = () => installView?.qq?.profiles.find(p => p.id === installView.qq.activeId)
-const qqModeName = row => row?.kind === 'official' ? 'QQ 官方 · 出站 WebSocket' : 'OneBot · ' + (row?.direction === 'reverse' ? '本机反向' : '正向')
+const qqModeName = row => row?.kind === 'official' ? 'QQ 官方 · 出站 WebSocket' : row?.launcher === 'snowluma' ? (/snowluma/i.test(row.label) ? '本机直连' : 'SnowLuma · 本机直连') : 'OneBot · ' + (row?.direction === 'reverse' ? '本机反向' : '正向')
 const qqApi = '/api/install/qq/'
+let deskBusy=false,deskChecked=0,napPending=false,napContext=''
+async function checkDesktop(force=false){
+  if(deskBusy || (!force && Date.now()-deskChecked<90000))return
+  const box=$('#desktop-check'),button=$('#desk-again')
+  deskBusy=true;button.disabled=true;button.textContent='检查中…'
+  try{
+    const r=await send(qqApi+'health',{},18500)
+    if(!r.ok || !r.report)throw Error()
+    const {state,summary,version,detail}=r.report
+    box.dataset.state=state
+    $('#desk-summary').textContent=summary
+    $('#desk-detail').textContent=(version?'QQ '+version+' · ':'')+detail
+    $('#desk-official').hidden=state==='verified'||state==='unknown'
+    if(state!=='verified')$('#desk-info').open=true
+  }catch{
+    box.dataset.state='error';$('#desk-summary').textContent='未完成检查，请重试'
+    $('#desk-detail').textContent='检查超时或控制台已重启，不影响已连接的服务。';$('#desk-official').hidden=true
+  }finally{deskChecked=Date.now();deskBusy=false;button.disabled=false;button.textContent='重新检查'}
+}
+function refreshDeskContext(){
+  const view=installView?.qq, p=qqCurrent(), edited=$('#qq-launcher').value, snowEdit=$('#qq-kind').value==='onebot' && edited==='snowluma'
+  const context=String(installView?.version)+':'+p?.id
+  if(context!==napContext){napContext=context;$('#nap-test-note').textContent=''}
+  const notes=[]
+  if(view?.launcher?.protectedMode && !snowEdit)notes.push('此 NapCat 仅连接独立服务，不运行旧启动脚本。')
+  if(view?.snowManaged && !snowEdit && p?.launcher!=='snowluma')notes.push('SnowLuma 仍在运行。换用其他服务前，可在 SnowLuma 卡片停止它。')
+  if(STATE?.running && STATE?.install?.connection?.id && STATE.install.connection.id!==p?.id)notes.push('当前机器人仍使用上一个接入。停止连接并重新启动后才切换。')
+  $('#desk-switch').textContent=notes.join(' ');$('#desk-switch').hidden=!notes.length
+  $('#desk-nap').hidden=p?.launcher!=='napcat'||p?.direction!=='forward'||snowEdit||$('#qq-saved').value!==p?.id||qqEditId!==p?.id
+  $('#nap-test').disabled=napPending||qqRunBusy
+}
+async function testNapService(){
+  if(napPending||qqRunBusy)return
+  const out=$('#nap-test-note'),p=qqCurrent(),context=napContext
+  napPending=true;$('#nap-test').disabled=true;out.textContent='正在核验已保存的地址和账号…'
+  try{
+    const r=await send(qqApi+'nap-check',{id:p.id,version:installView.version},8000)
+    if(context===napContext)out.textContent=r.ok?'已确认 NapCat · QQ 尾号 '+r.suffix:reason(r)
+  }catch{if(context===napContext)out.textContent='暂时无法连接，请稍后再试。'}
+  finally{napPending=false;refreshDeskContext()}
+}
 function setupQqProfiles(registry, reset = false){
   if (!registry) return
   const select = $('#qq-saved'), before = select.value, active = qqCurrent()
@@ -4174,6 +4236,9 @@ function setupQqProfiles(registry, reset = false){
   $('#qq-onebot-settings').hidden=active?.kind !== 'onebot'
   $('#qq-official-sessions').hidden=active?.kind !== 'official'
   $('#qq-current').textContent=active ? '当前接入：'+active.label+' · '+qqModeName(active) : '未选择接入'
+  $('#napcat-panel').hidden=active?.launcher!=='napcat'
+  if(!$('#tab-kit').hidden)void checkDesktop()
+  if(CFG_VIEW) showGateway(CFG_VIEW)
   if (reset || !$('#qq-label').value.trim() && !qqDraft) loadQqEditor()
   renderQqRuntime()
 }
@@ -4183,7 +4248,209 @@ function loadQqEditor(){
   if (qqDraft) { toast('先保存或取消扫码。'); $('#qq-saved').value=qqEditId || installView.qq.activeId; return }
   initQqEditor(p)
 }
+// The account ticket holds only an opaque reference. The trusted directory's
+// OneBot token never needs to enter this page.
+let snowTicket='', snowEpoch=0, snowTimer, snowManaged=false, snowBusy=false
+const snowPath=()=>$('#snow-dir').value.trim()
+const snowNote=t=>{ $('#snow-note').textContent=t }
+function snowForget(){
+  if(snowTicket)$('#qq-token').placeholder='重新识别或填写令牌'
+  snowTicket=''; $('#snow-list').replaceChildren();$('#snow-list').hidden=true
+}
+function snowCancel(){clearTimeout(snowTimer);snowEpoch++;snowForget();snowBusy=false}
+function snowShow(info={}){
+  const path=snowPath(), panel=$('#snow-panel'), visible=!!path
+  snowManaged=!!info.managed
+  $('#snow-pass-box').hidden=!info.fresh||snowManaged
+  if($('#snow-pass-box').hidden)$('#snow-pass').value=''
+  $('#snow-start').hidden=snowManaged
+  $('#snow-start').disabled=!visible||snowBusy||!!info.other
+  $('#snow-stop').hidden=!snowManaged
+  $('#snow-stop').disabled=snowBusy
+  $('#snow-qq').disabled=!visible||snowBusy
+  $('#snow-watch').disabled=!visible||snowBusy
+  $('#snow-browse').disabled=snowBusy
+  $('#snow-dir').readOnly=snowBusy
+  const target=info.panel || (!snowManaged && info.defaultPanel) || ''
+  panel.hidden=!target
+  if(target)panel.href=target;else panel.removeAttribute('href')
+  panel.textContent=snowManaged?'打开接入面板 ↗':'打开本机面板 ↗'
+  $('#snow-badge').textContent=snowManaged?(info.panel?'管理页已就绪':'进程已启动'):(info.path?'已识别 2.4.2':'选择安装位置')
+}
+function snowMirror(){
+  $('#qq-launcher-path').value=snowPath()
+  $('#qq-launcher-path').dispatchEvent(new Event('input',{bubbles:true}))
+}
+async function snowRequest(action,extra={}){
+  const r=await send(qqApi+'snow-desk/'+action,{path:snowPath(),version:installView?.version,...extra},action==='qq'?17000:15500)
+  if(!r.ok)throw Error(reason(r));return r
+}
+async function snowInspect(recover=false){
+  const rev=snowEpoch
+  if(!snowPath()&&!recover)return
+  try{
+    const r=await snowRequest('info')
+    if(rev!==snowEpoch || $('#snow-card').hidden || snowBusy || !r.path)return
+    if(!snowPath()&&recover){$('#snow-dir').value=r.path;snowMirror()}
+    snowShow(r)
+    snowNote(r.failed || (r.managed?'可打开桌面 QQ，完成登录后在接入面板选择对应账号。':r.other?'已有另一份 SnowLuma 正在运行，请先回到原目录停止。':r.fresh?'首次使用，请设置 SnowLuma 管理密码。它不是 QQ 密码。':'可直接启动；若已自行启动，请点「识别账号」。'))
+  }catch(e){if(rev===snowEpoch&&!snowBusy)snowNote(e.message)}
+}
+function snowInit(p){
+  snowCancel();$('#snow-dir').value=p.launcher==='snowluma'?p.launcherPath||'':'';$('#snow-pass').value=''
+  $('#snow-advanced').open=false
+  snowShow();snowNote('选择已解压的 SnowLuma 文件夹，下一步可在这里启动。')
+  if(p.launcher==='snowluma')queueMicrotask(()=>snowInspect(!p.id))
+}
+function snowPathChanged(){
+  snowCancel();snowMirror();$('#snow-pass').value='';snowShow();snowNote('选择含 launcher.bat 的安装目录。')
+  snowTimer=setTimeout(()=>snowInspect(),450)
+}
+async function snowBrowse(){
+  if(snowBusy)return
+  const rev=snowEpoch, btn=$('#snow-browse');btn.disabled=true
+  try{
+    const r=await send(qqApi+'pick-folder',{kind:'snowluma'},95000)
+    if(rev!==snowEpoch)return
+    if(!r.ok)throw Error(reason(r))
+    if(r.path){$('#snow-dir').value=r.path;snowPathChanged();clearTimeout(snowTimer);await snowInspect()}
+  }catch(e){if(rev===snowEpoch)snowNote(e.message)}finally{if(rev===snowEpoch)btn.disabled=false}
+}
+function snowUse(row){
+  const pinned=$('#qq-expected-bot').value.trim()
+  if(pinned && pinned!==row.account)return snowNote('账号与固定 QQ 不符，请重新选择。')
+  $('#qq-expected-bot').value=row.account;$('#qq-ws-url').value=row.url;$('#qq-token').value=''
+  $('#qq-token').placeholder=row.saved?'同一地址留空保留':'已从本机读取，保存时写入';snowTicket=row.saved?'':row.id
+  $('#qq-label').dispatchEvent(new Event('input',{bubbles:true}))
+  $('#snow-list').hidden=true;$('#snow-list').replaceChildren()
+  $('#snow-badge').textContent='账号已核验'
+  const unchanged=row.saved&&qqCurrent()?.id===qqEditId&&$('#qq-label').value.trim()===qqCurrent()?.label
+  snowNote('已确认 QQ '+row.account+'。'+(unchanged?'接入配置未变，无需重新保存。':'点击下方「保存并设为当前」即可。'))
+}
+function snowWait(){
+  const rev=snowEpoch, until=Date.now()+180000
+  clearTimeout(snowTimer)
+  async function tick(){
+    if(rev!==snowEpoch||$('#snow-card').hidden||qqSaveBusy)return
+    if(Date.now()>until){snowNote('已暂停等候，登录后点「识别账号」即可继续。');return}
+    try{
+      const r=await snowRequest('poll',{editId:qqEditId,expected:$('#qq-expected-bot').value.trim()})
+      if(rev!==snowEpoch||qqSaveBusy)return
+      snowShow(r)
+      if(r.failed)return snowNote(r.failed)
+      if(r.found?.length===1)return snowUse(r.found[0])
+      if(r.found?.length){
+        const box=$('#snow-list');box.hidden=false;box.replaceChildren()
+        snowNote('发现多个在线账号，请选择作为机器人的 QQ。')
+        for(const row of r.found){const b=el('button','QQ '+row.account,'ghost');b.type='button';b.onclick=()=>snowUse(row);box.append(b)}
+        return
+      }
+      snowNote((r.hint||'正在等候账号。')+' 登录后会自动识别。')
+      snowTimer=setTimeout(tick,4500)
+    }catch(e){if(rev===snowEpoch)snowNote(e.message)}
+  }
+  tick()
+}
+async function snowAct(action){
+  if(snowBusy||!snowPath()||qqSaveBusy)return
+  const path=snowPath(), rev=snowEpoch
+  if(action==='start'){
+    if(!$('#snow-pass-box').hidden&&!$('#snow-pass').value)return $('#snow-pass').focus()
+    if(!await confirmAction('启动这份已安装的 SnowLuma，并识别该目录的本机 OneBot 账号？\n'+path+'\n请确认来源可信并已阅读其许可与隐私说明。不会代签协议或授予回复权限。'))return
+  }
+  if(action==='watch' && !snowManaged && !await confirmAction('只检查这个目录的本机 OneBot 服务，不启动程序。\n'+path))return
+  if(action==='stop' && !await confirmAction('停止本控制台启动的 SnowLuma？会断开使用它的连接，不关闭桌面 QQ。'))return
+  if(rev!==snowEpoch||path!==snowPath())return
+  snowCancel();const active=snowEpoch;snowBusy=true
+  const secret=action==='start'?$('#snow-pass').value:''
+  const panel=$('#snow-panel'), previous={managed:snowManaged,panel:panel.hidden?'':panel.href,fresh:!$('#snow-pass-box').hidden}
+  snowShow(previous);snowNote(action==='start'?'正在检查安装并启动…':action==='stop'?'正在停止…':action==='qq'?'正在打开桌面 QQ…':'正在识别…')
+  try{
+    const r=await snowRequest(action,{confirmed:true,...(secret?{password:secret}:{})})
+    if(active!==snowEpoch)return
+    snowBusy=false;$('#snow-pass').value='';snowShow(r)
+    if(installView?.qq){installView.qq.snowManaged=!!r.managed;refreshDeskContext()}
+    if(action==='stop'){snowNote('已停止 SnowLuma，未关闭 QQ。');await snowInspect();return}
+    if(action==='qq'&&!r.managed){snowNote('请在腾讯窗口完成登录，已有服务可点「识别账号」。');return}
+    snowNote('请在桌面 QQ 登录，然后从接入面板选择账号。');snowWait()
+  }catch(e){
+    if(active!==snowEpoch)return
+    if(action==='qq')void checkDesktop(true)
+    snowBusy=false;$('#snow-pass').value='';await snowInspect();if(active===snowEpoch)snowNote(e.message)
+  }
+}
+function snowAdvanced(){
+  const compact=!$('#snow-card').hidden&&!$('#snow-advanced').open
+  for(const id of ['qq-expected-bot','qq-ws-url','qq-token'])$('#'+id).closest('label.field').hidden=compact || (id!=='qq-expected-bot'&&$('#qq-direction').value!=='forward')
+}
+$('#snow-panel')?.addEventListener('click',event=>{
+  const panel=event.currentTarget
+  if(!panel.hasAttribute('href') || event.metaKey || event.ctrlKey || event.shiftKey)return
+  event.preventDefault()
+  window.open(panel.href,'_blank','popup,width=1000,height=760,noopener,noreferrer')
+})
+$('#snow-dir')?.addEventListener('input',snowPathChanged)
+$('#snow-advanced')?.addEventListener('toggle',snowAdvanced)
+for(const id of ['qq-expected-bot','qq-ws-url','qq-token'])$('#'+id)?.addEventListener('input',()=>{
+  if(!$('#snow-card').hidden){snowCancel();$('#snow-badge').textContent='手动接入';snowNote('已切换为手动设置，保存前可先测试连接。')}
+})
+
+let snowRevision = 0
+function resetSnowCheck(){
+  snowRevision++
+  $('#snow-result').textContent=''
+  $('#snow-check').disabled=false
+}
+function snowFields(){
+  return {id:qqEditId || undefined, kind:'onebot',launcherPath:snowPath(),label:$('#qq-label').value.trim(),launcher:'snowluma', direction:'forward',
+    expectedBot:$('#qq-expected-bot').value.trim(),wsUrl:$('#qq-ws-url').value.trim(),token:$('#qq-token').value.trim()}
+}
+async function importSnowFile(input){
+  const file=input.files?.[0]; input.value=''
+  if (!file || qqSaveBusy) return
+  resetSnowCheck()
+  const revision=snowRevision, out=$('#snow-result')
+  try {
+    const match=/^onebot(?:_([1-9]\d{4,19}))?\.json$/i.exec(file.name)
+    if (!match || file.size>1048576) throw Error('请选择 SnowLuma 的 config 目录内的 onebot_账号.json 或 onebot.json。')
+    let doc
+    try { doc=JSON.parse((await file.text()).replace(/^\uFEFF/,'')) } catch { throw Error('配置文件不是有效的 JSON。') }
+    if (revision!==snowRevision) return
+    const servers=doc?.networks?.wsServers
+    const rows=Array.isArray(servers)?servers.filter(x=>x && x.enabled!==false && (x.role??'Universal')==='Universal'):[]
+    if (!rows.length) throw Error('没有启用的通用 WS 服务。请在 SnowLuma 开启 Universal，或手动填写。')
+    if (rows.length>1) throw Error('有多个通用 WS 服务，请在下方手动填写要用的地址和令牌。')
+    const {host,port,path='/',accessToken='',messageFormat='array'}=rows[0]
+    if (!['localhost','127.0.0.1','0.0.0.0','::1','::','[::1]'].includes(host) || !Number.isInteger(port) || port<1 || port>65535 || typeof path!=='string' || !/^\/(?!\/)[^?#\\\s\p{Cc}]*$/u.test(path)) throw Error('请确认 WS 服务使用本机地址、合法端口与路径。')
+    if (messageFormat!=='array') throw Error('请先在 SnowLuma 将消息格式设为 array，再重新导入。')
+    if (typeof accessToken!=='string' || !/^[\x21-\x7e]{1,300}$/.test(accessToken)) throw Error('未读到有效的访问令牌，请在 SnowLuma 确认后手动填写。')
+    const local=host.includes(':')?'[::1]':'127.0.0.1'
+    const address=new URL('ws://'+local+':'+port+path)
+    if (address.hostname!==local || address.pathname!==path) throw Error('路径需要手动确认，请核对后填写。')
+    const pinned=$('#qq-expected-bot').value.trim()
+    if (pinned && match[1] && pinned!==match[1]) throw Error('文件账号和已填写的 QQ 不同，请新增接入或先核对固定账号。')
+    $('#qq-ws-url').value=address.href; $('#qq-token').value=accessToken
+    if (match[1]) $('#qq-expected-bot').value=match[1]
+    $('#qq-token').dispatchEvent(new Event('input',{bubbles:true}))
+    out.textContent='已填入本机连接信息，尚未保存。可先测试连接。'
+  }catch(e){ if(revision===snowRevision) out.textContent='未导入：'+e.message }
+}
+async function checkSnowConnection(){
+  if (!installView?.qq || qqSaveBusy || qqDraft) return
+  const revision=++snowRevision, out=$('#snow-result'), b=$('#snow-check')
+  b.disabled=true; out.textContent='正在核对协议端和登录账号…'
+  try {
+    const r=await send(qqApi+'snow-check',{version:installView.version,profile:snowFields(),snowTicket},7500)
+    if(revision!==snowRevision) return
+    if(!r.ok) throw Error(reason(r))
+    out.textContent='已确认 SnowLuma · QQ 尾号 '+r.suffix+'。测试不会启动机器人。'
+  }catch(e){ if(revision===snowRevision) out.textContent='未通过：'+e.message }
+  finally{ if(revision===snowRevision)b.disabled=false }
+}
+$('#qq-editor')?.addEventListener('input',resetSnowCheck)
+
 function initQqEditor(p){
+  resetSnowCheck()
   qqEditId = p.id || ''
   $('#qq-label').value=p.label || ''
   $('#qq-kind').value=p.kind || 'onebot'; $('#qq-kind').disabled=!!p.id
@@ -4195,18 +4462,30 @@ function initQqEditor(p){
   $('#qq-token').value=''; $('#qq-token').placeholder=p.direction==='forward' && p.configured?'同一地址留空保留':'本机无令牌时可留空'
   $('#qq-expected-bot').value=p.expectedBot || ''
   $('#qq-launcher').value=p.launcher || 'napcat'; $('#qq-launcher-path').value=p.launcherPath || ''
+  snowInit(p)
   $('#qq-edit-result').textContent=p.id?'正在查看已保存的接入；修改后需保存。':'新配置；保存不会直接登录或启动进程。'
   renderQqEditor()
 }
 function newQqProfile(kind){
   if (!installView?.qq || qqDraft) return toast('先读取配置，并处理当前扫码。')
+  if (kind==='snowluma') return initQqEditor({kind:'onebot',launcher:'snowluma',direction:'forward',label:'我的 SnowLuma'})
   initQqEditor({kind,label:kind==='official'?'QQ 官方机器人':'OneBot 登录器'})
   $('#qq-label').focus()
 }
 function renderQqEditor(){
-  const official=$('#qq-kind').value==='official', forward=$('#qq-direction').value==='forward', external=$('#qq-launcher').value==='external'
+  const official=$('#qq-kind').value==='official', forward=$('#qq-direction').value==='forward'||$('#qq-launcher').value==='snowluma', external=['external','snowluma'].includes($('#qq-launcher').value)
+  const snow=!official && $('#qq-launcher').value==='snowluma'
+  $('#snow-card').hidden=!snow
+  refreshDeskContext()
+  $('#qq-find-launcher').hidden=snow
+  $('#qq-found').hidden=snow
+  $('#qq-launcher option[value=snowluma]').hidden=!snow
+  $('#qq-launcher option[value=snowluma]').disabled=!snow
+  for(const id of ['qq-kind','qq-direction','qq-launcher']) $('#'+id).closest('label.field').hidden=snow
+  if(snow)$('#qq-direction').value='forward'
   $('#qq-official-fields').hidden=!official; $('#qq-onebot-fields').hidden=official
   $('#qq-forward-url').hidden=!forward; $('#qq-forward-token').hidden=!forward; $('#qq-reverse-port').hidden=forward
+  snowAdvanced()
   $('#qq-launcher-dir').hidden=external; $('#qq-pick').hidden=external
   $('#qq-qr-start').disabled=!!qqDraft
   $('#qq-select').disabled=!installView?.qq || $('#qq-saved').value===installView.qq.activeId || !!qqDraft
@@ -4214,7 +4493,7 @@ function renderQqEditor(){
 function renderQqRuntime(){
   const active=qqCurrent(); if (!active) return
   const r=STATE, bound=r?.install?.connection?.id===active.id
-  const hints={ waiting_peer:'正在本机监听：等待 OneBot 协议端回连',forward_waiting_login:'正在等待 OneBot 登录，会自动再核验',verifying:'正在核验账号或凭据',
+  const hints={ snowluma_waiting:'正在等待 SnowLuma，请检查登录、WS 端口和令牌',waiting_peer:'正在本机监听：等待 OneBot 协议端回连',forward_waiting_login:'正在等待 OneBot 登录，会自动再核验',verifying:'正在核验账号或凭据',
     identity_verified:'已收到认证连接，正在加载原会话体系',connecting:'正在连接腾讯网关', reconnecting:'正在恢复连接',blocked:'连接被阻止，请看原因',
     stopped:'已停止',online:'账号已核验，连接在线' }
   const faults={ identity_mismatch:'连来的是另一账号或账号核验失败',token_refused:'反向令牌不一致',identity_timeout:'协议端未返回账号核验结果',
@@ -4223,13 +4502,14 @@ function renderQqRuntime(){
     official_connect_failed:'检查 AppID / AppSecret、IP 白名单、事件权限及网络',official_gateway_disconnected:'官方网关已断开',official_identity_or_policy_invalid:'官方身份或授权文件无法核验' }
   let message=bound && r?.connected===true ? '账号已核验：'+(r.account?.name || r.account?.uid || '') :
     r?.running && !bound ? '接入正在启动或尚未返回状态' : bound ? hints[r.connectionState] || '尚未核验账号' : '未启动所选接入'
-  if (bound && r.lastError) message += ' · '+(faults[r.lastError] || '接入有待检查')
+  if (bound && r.lastError) message += ' · '+(faults[r.lastError] || (active.launcher==='snowluma' && r.connectionState==='blocked' ? '请确认端口属于 SnowLuma，固定 QQ 与登录账号一致' : '接入有待检查'))
   $('#qq-connect-state').textContent=message
   $('#qq-start').disabled=qqRunBusy || !!qqDraft || r?.running===true || !!installView.issues?.length
   $('#qq-stop').disabled=qqRunBusy || r?.running===false || !r
-  const isLauncher=active.kind==='onebot' && active.launcher!=='external'
+  const isLauncher=active.kind==='onebot' && !['external','snowluma'].includes(active.launcher)
   if (isLauncher && installView.qq.launcher?.running && !(bound && r?.connected===true)) $('#qq-connect-state').textContent += ' · 登录器已启动，等待登录完成'
-  $('#qq-launch').hidden=!isLauncher; $('#qq-launch').disabled=qqRunBusy || !!qqDraft || (bound && r?.connected===true) || !installView.qq.launcher?.available
+  refreshDeskContext()
+  $('#qq-launch').hidden=!isLauncher || !!installView.qq.launcher?.protectedMode; $('#qq-launch').disabled=qqRunBusy || !!qqDraft || (bound && r?.connected===true) || !installView.qq.launcher?.available
   $('#qq-reveal').hidden=!(active.kind==='onebot'&&active.direction==='reverse')
 }
 async function saveQqConnection(activate){
@@ -4240,12 +4520,15 @@ async function saveQqConnection(activate){
   const profile=kind==='official' ? {...base,appId:$('#qq-app-id').value.trim(),appSecret:$('#qq-secret').value.trim()} :
     {...base,direction:$('#qq-direction').value,wsUrl:$('#qq-ws-url').value.trim(),token:$('#qq-token').value.trim(),port:Number($('#qq-port').value),
      expectedBot:$('#qq-expected-bot').value.trim(),launcher:$('#qq-launcher').value,launcherPath:$('#qq-launcher-path').value.trim()}
+  if(profile.launcher==='snowluma' && snowBusy)return toast('请等当前启动操作结束。')
+  if(profile.launcher==='snowluma' && !snowTicket && !profile.token && !qqEditId && !$('#snow-advanced').open)return snowNote('请先识别账号，或展开手动接入填写地址。')
+  resetSnowCheck()
   qqSaveBusy=true; msg.textContent='正在保存接入配置…'
   try {
-    const r=await send(qqApi+'save',{version:installView.version,profile,activate,enrollment:qqDraft?.enrollment},10000)
+    const r=await send(qqApi+'save',{version:installView.version,profile,activate,snowTicket:profile.launcher==='snowluma'?snowTicket:undefined,enrollment:qqDraft?.enrollment},10000)
     if (!r.ok) throw Error(reason(r))
     clearQqQrView(); setupView(r,true)
-    $('#qq-saved').value=r.applied; loadQqEditor(); $('#qq-edit-result').textContent=activate?'已设为当前；还没有启动。':'已保存；不会改变当前接入。'
+    $('#qq-saved').value=r.applied; loadQqEditor(); $('#qq-edit-result').textContent=r.needsRestart?'已保存，重启机器人后生效。':activate?'已设为当前；还没有启动。':'已保存；不会改变当前接入。'
   } catch(e) { msg.textContent='未保存：'+e.message }
   finally { qqSaveBusy=false }
 }
@@ -4257,7 +4540,7 @@ async function chooseQqConnection(){
     const r=await send(qqApi+'select',{version:installView.version,id},10000)
     if (!r.ok) throw Error(reason(r))
     $('#qq-reverse-detail').hidden=true; $('#qq-reverse-detail').textContent=''
-    $('#qq-session-list').replaceChildren(); setupView(r,true); msg.textContent='已切换选择，未启动。'; refresh()
+    $('#qq-session-list').replaceChildren(); setupView(r,true); msg.textContent=r.needsRestart?'已切换，重启机器人后生效。':'已切换选择，未启动。'; refresh()
   } catch(e) { msg.textContent='没有切换：'+e.message }
   finally { qqSaveBusy=false }
 }
@@ -4282,22 +4565,14 @@ async function pickQqFolder(){
 async function launchQqClient(){
   const p=qqCurrent(), msg=$('#qq-run-result')
   if (!p || qqRunBusy || !await confirmAction('启动你确认的本机登录器？不提权，也不会强关其他 QQ。\n'+p.launcherPath)) return
-  qqRunBusy=true; renderQqRuntime(); msg.textContent='正在拉起…（会等 QQ 真的起来再报结果）'
+  qqRunBusy=true; renderQqRuntime(); msg.textContent='正在核验桌面环境…'
   try {
     const since=Date.now()-5000
     const r=await send(qqApi+'launch',{id:p.id,version:installView.version,confirmed:true},30000)
     if (!r.ok) throw Error(reason(r))
     if (r.status && qqCurrent()?.id===p.id) installView.qq.launcher = r.status
-    // 2026-12-08：拉起来后自动等二维码；带 -QuickLogin 时只会短暂等一下，防止登录态失效时干等。
-    if (r.status?.quickLogin) {
-      msg.textContent='已拉起登录器，正在用保存的登录态登录…'
-      if (await waitNapcatQr(3, since)) msg.textContent='免扫码没成功，已生成新二维码，请扫下面那张。'
-      else msg.textContent='登录器已拉起（用保存的登录态免扫码）。'
-    } else {
-      msg.textContent=(r.msg||'已拉起登录器。')+' 正在等二维码…'
-      if (await waitNapcatQr(6, since)) msg.textContent='登录器已拉起；二维码已生成，用手机 QQ 扫下面那张。'
-      else msg.textContent='登录器已拉起；二维码还没出来，稍后点「刷新二维码与日志」。'
-    }
+    msg.textContent=r.msg||'登录器已启动。'
+    if(p.launcher==='napcat' && await waitNapcatQr(6,since))msg.textContent='登录器已启动，二维码已生成。'
   } catch(e) { msg.textContent='无法拉起：'+e.message }
   finally { qqRunBusy=false; await refresh(); renderQqRuntime() }
 }

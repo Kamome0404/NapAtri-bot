@@ -583,7 +583,9 @@ export function createAstrBotBridge(home,{fetcher=fetch,now=Date.now,read=null}=
     const log=openSync(join(root,'component.log'),'a',0o600)
     progress.reset()
     let child
-    try { child=spawn(launch,args,{cwd:root,env,detached:true,windowsHide:true,stdio:['ignore',log,log]}) }
+    // Windows DETACHED_PROCESS leaves the venv launcher without a console; its child can pop one up.
+    // Use the hidden console from windowsHide instead. Keep log handles and unref below.
+    try { child=spawn(launch,args,{cwd:root,env,detached:process.platform!=='win32',windowsHide:true,stdio:['ignore',log,log]}) }
     finally { closeSync(log) }
     starting={child, at:now()}
     child.once('error',e=>{if(starting?.child===child)starting={error:e.code==='ENOENT'?'python_missing':'start_error'}})
