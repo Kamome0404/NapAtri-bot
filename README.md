@@ -1,11 +1,21 @@
-# NapAtri 0.1.7-rc.5 · AstrBot 社区部分兼容版 · Windows x64
-！！！运行需要node js环境！！！如果需要使用插件市场，则需要准备python3.14
+# NapAtri 0.1.8-rc.1 · AstrBot 社区部分兼容版 · Windows x64
+### Windows x64 快速开始
 
-如果需要，release里面有逆向修改过，适配现版本及以后更新版本QQ的napcat。但是启用它会让napcat注入hook，使现在的QQ暂时无法通过桌面快捷方式以及应用程序进入客户端界面，建议启用前备份现版本QQ，并且及时保存重要数据文件。想让QQ改回来可以叫ai帮忙解除，亲测有用
+1. 到 [v0.1.8-rc.1 发布页](https://github.com/Kamome0404/NapAtri-bot/releases/tag/v0.1.8-rc.1)，在 Assets 里下载 `NapAtri-0.1.8-rc.1-win-x64-astrbot.zip`，不要选 `Source code`。
+2. 解压后双击 `打开 NapAtri.cmd`。安装包已内置 Node.js，不用另装；首次打开只启动本机控制台，不连接 QQ。
+3. 在控制台填入模型地址、模型名和 API Key，点「测试连接」，通过后再点「保存 API 配置」。
 
-**rc.5 定点修补：** 兼容官方 QQ v2 消息 ID 的单个尾部 `!`，保留原有会话授权和回执规则；控制台手动发送不再把未提交或结果未知报成「已提交」；ComfyUI 已提交但等待超时时，提醒先查原队列，不要重复提交。没有新增权限或依赖。
+**AstrBot 插件是可选的。** 只用 NapAtri 本体不需要 Python。要用 AstrBot 插件市场，再安装 Windows x64 Python 3.12，并保留 Python Launcher（`py -3.12`），然后在「连接器 → AstrBot 插件」里启用组件。
 
-目前的连接器只通过了napcat适配，其余连接器的适配确认将在不久后更新。 
+如果需要，release里面有逆向修改过，适配现版本及以后更新版本QQ的napcat。目前已0.1.8版本已经不支持钩子注入。仍可支持napcat，
+
+## v0.1.8-rc.1 更新内容
+
+- **AstrBot 插件兼容**：扩展群管理、群文件、富媒体回复、等待后续消息和后台任务等接口。兼容范围有所扩大，但还没有逐一验证整个插件市场。
+- **模型接口**：Runtime 新增通用 OpenAI 兼容接口支持，改进工具调用时推理字段的传递，并调整视觉请求的兼容处理。
+- **QQ 接入**：更新 SnowLuma 的 OneBot v11 接入、连接状态检查及控制台相关操作。
+
+目前的连接器完成了napcat与snowluma的适配，
 
 最新更新：目前已经适配记忆，回复，人格等部分插件，但还不能证明全部插件已经适配成功。我会持续更新，做更多类型插件的适配的。
 
