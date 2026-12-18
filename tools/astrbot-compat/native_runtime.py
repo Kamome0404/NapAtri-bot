@@ -12,6 +12,7 @@ import asyncio
 import base64
 import hmac
 import json
+import math
 import re
 import secrets
 import tempfile
@@ -53,6 +54,162 @@ MAX_BUFFER = 16 * 1024 * 1024
 MODEL_NAME = re.compile(r"[a-zA-Z0-9_.:/-]{1,90}\Z")
 QQ_ID = re.compile(r"[1-9]\d{4,19}\Z")
 REQUEST_ID = re.compile(r"[a-f0-9]{32}\Z")
+
+
+# Public plugin chat options that AstrBot 4.30.3 accepts as OpenAI-compatible
+# kwargs but drops in ProviderOpenAIOfficial._prepare_chat_payload. They belong
+# only to the one bound napAtri-chat provider instance and only to its
+# non-streaming text_chat call; nothing here is written to shared attributes.
+_RESPONSE_FORMAT_KEYS = {
+    "text": frozenset(("type",)),
+    "json_object": frozenset(("type",)),
+    "json_schema": frozenset(("type", "json_schema")),
+}
+_JSON_SCHEMA_KEYS = frozenset(("name", "description", "schema", "strict"))
+_JSON_SCHEMA_NAME = re.compile(r"[A-Za-z0-9_-]{1,64}\Z")
+_JSON_MAX_DEPTH = 64
+_JSON_MAX_NODES = 4096
+_PLUGIN_OPTIONS_KWARG = "_napatri_plugin_chat_options_v1"
+_PLUGIN_CHAT_MARK = object()
+
+
+def _plain_json_snapshot(value, budget, depth=0):
+    """Validate a pure JSON value and return an owned snapshot of it.
+
+    The budget is charged on every visit, including shared subtrees, so a
+    shared DAG cannot expand without bound. Strings must be strict UTF-8.
+    """
+    if depth > _JSON_MAX_DEPTH or budget[0] <= 0:
+        return False, None
+    budget[0] -= 1
+    if value is None or type(value) is bool:
+        return True, value
+    if type(value) is str:
+        try:
+            value.encode("utf-8")
+        except UnicodeEncodeError:
+            return False, None
+        return True, value
+    if type(value) is int:
+        return True, value
+    if type(value) is float:
+        return (True, value) if math.isfinite(value) else (False, None)
+    if type(value) is list:
+        result = []
+        for item in value:
+            ok, snapshot = _plain_json_snapshot(item, budget, depth + 1)
+            if not ok:
+                return False, None
+            result.append(snapshot)
+        return True, result
+    if type(value) is dict:
+        result = {}
+        for key, item in value.items():
+            if type(key) is not str:
+                return False, None
+            try:
+                key.encode("utf-8")
+            except UnicodeEncodeError:
+                return False, None
+            ok, snapshot = _plain_json_snapshot(item, budget, depth + 1)
+            if not ok:
+                return False, None
+            result[key] = snapshot
+        return True, result
+    return False, None
+
+
+def _response_format_snapshot(value):
+    """Return an owned copy of a standard response_format, or None to ignore."""
+    if type(value) is not dict:
+        return None
+    kind = value.get("type")
+    if type(kind) is not str or kind not in _RESPONSE_FORMAT_KEYS:
+        return None
+    if set(value) != _RESPONSE_FORMAT_KEYS[kind]:
+        return None
+    if kind != "json_schema":
+        return {"type": kind}
+    spec = value.get("json_schema")
+    if type(spec) is not dict or not set(spec) <= _JSON_SCHEMA_KEYS:
+        return None
+    name = spec.get("name")
+    if type(name) is not str or _JSON_SCHEMA_NAME.fullmatch(name) is None:
+        return None
+    description = spec.get("description")
+    if description is not None:
+        if type(description) is not str:
+            return None
+        try:
+            description.encode("utf-8")
+        except UnicodeEncodeError:
+            return None
+    strict = spec.get("strict")
+    if strict is not None and type(strict) is not bool:
+        return None
+    schema = spec.get("schema")
+    if type(schema) is not dict:
+        return None
+    ok, schema_snapshot = _plain_json_snapshot(schema, [_JSON_MAX_NODES])
+    if not ok:
+        return None
+    try:
+        json.dumps(schema_snapshot, allow_nan=False)
+    except (TypeError, ValueError, OverflowError, RecursionError):
+        return None
+    snapshot = {"type": "json_schema", "json_schema": {"name": name, "schema": schema_snapshot}}
+    if description is not None:
+        snapshot["json_schema"]["description"] = description
+    if strict is not None:
+        snapshot["json_schema"]["strict"] = strict
+    return snapshot
+
+
+def _in_range(value, low, high):
+    if type(value) is int:
+        return low <= value <= high
+    return type(value) is float and math.isfinite(value) and low <= value <= high
+
+
+def _plugin_chat_options(kwargs):
+    options = {}
+    temperature = kwargs.get("temperature")
+    if _in_range(temperature, 0, 2):
+        options["temperature"] = temperature
+    top_p = kwargs.get("top_p")
+    if _in_range(top_p, 0, 1):
+        options["top_p"] = top_p
+    response_format = _response_format_snapshot(kwargs.get("response_format"))
+    if response_format is not None:
+        options["response_format"] = response_format
+    return options or None
+
+
+class _NativePluginProvider(ProviderOpenAIOfficial):
+    """The bound gateway provider, with a local fix for public kwargs dropped by
+    AstrBot 4.30.3. Inherits streaming and every other SDK behaviour unchanged."""
+
+    async def text_chat(self, prompt=None, session_id=None, image_urls=None, audio_urls=None,
+                        func_tool=None, contexts=None, system_prompt=None, tool_calls_result=None,
+                        model=None, extra_user_content_parts=None, tool_choice="auto",
+                        request_max_retries=None, **kwargs):
+        # Only the non-streaming entry adds this marker; any caller-supplied
+        # value under our private keyword is replaced (never trusted).
+        kwargs = {**kwargs, _PLUGIN_OPTIONS_KWARG: _PLUGIN_CHAT_MARK}
+        return await super().text_chat(prompt, session_id, image_urls, audio_urls, func_tool,
+            contexts, system_prompt, tool_calls_result, model, extra_user_content_parts,
+            tool_choice, request_max_retries, **kwargs)
+
+    async def _prepare_chat_payload(self, *args, **kwargs):
+        marked = kwargs.pop(_PLUGIN_OPTIONS_KWARG, None) is _PLUGIN_CHAT_MARK
+        # Validate + snapshot BEFORE awaiting the SDK (which assembles its
+        # messages across awaits). Never keep the caller's mutable schema ref.
+        options = _plugin_chat_options(kwargs) if marked else None
+        payloads, context_query = await super()._prepare_chat_payload(*args, **kwargs)
+        if options:
+            for key, value in options.items():
+                payloads.setdefault(key, value)  # never replace an SDK/host value
+        return payloads, context_query
 
 
 class ModelCall:
@@ -247,7 +404,7 @@ class NativeRuntime:
         if self.provider is None:
             if not self.model_base:
                 raise RuntimeError("Native model endpoint is not listening")
-            provider = ProviderOpenAIOfficial({
+            provider = _NativePluginProvider({
                 "id": PROVIDER_ID, "type": "openai_chat_completion", "enable": True,
                 "key": [self.model_token], "api_base": self.model_base,
                 "provider": "napatri", "model": model, "timeout": 180,
@@ -365,8 +522,8 @@ class NativeRuntime:
             await self.cancel_model(call)
             raise
 
-    async def request_text_once(self, messages):
-        """One ordinary JSON completion on the verified existing model link."""
+    async def request_text_once(self, messages, *, on_usage=None):
+        """One verified JSON completion; optionally report its usage without changing the text contract."""
         if not self.connected or not self.descriptor or not messages or len(messages) > 36:
             return None
         body = {"model": self.descriptor["model"], "messages": messages, "stream": False, "max_tokens": 900}
@@ -389,7 +546,16 @@ class NativeRuntime:
                     or message.get("function_call") or message.get("refusal")):
                 return None
             value = message.get("content")
-            return value if isinstance(value, str) and value.strip() and "\x00" not in value and len(value.encode("utf-8")) <= 16000 else None
+            if not isinstance(value, str) or not value.strip() or "\x00" in value or len(value.encode("utf-8")) > 16000:
+                return None
+            if on_usage is not None:
+                try:
+                    from native_model_response import final_response_usage
+
+                    on_usage(final_response_usage(data.get("usage")))
+                except Exception:
+                    pass  # Optional metadata cannot invalidate the accepted text.
+            return value
         except (UnicodeError, ValueError, httpx.RequestError):
             return None
         finally:

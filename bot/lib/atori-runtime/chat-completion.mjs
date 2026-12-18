@@ -78,6 +78,25 @@ export function completionUsage(input) {
   return Object.keys(numeric).length ? Object.freeze(numeric) : null
 }
 
+// A single completed response, not the turn ledger. Inspect the original fields
+// before completionUsage drops invalid values and nested cache information.
+export function finalResponseUsage(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const valid = n => Number.isSafeInteger(n) && n >= 0
+  const { prompt_tokens: input, completion_tokens: output, total_tokens: total,
+    prompt_cache_hit_tokens: hit, prompt_cache_miss_tokens: miss, prompt_tokens_details: details } = raw
+  if (!valid(input) || !valid(output) || !valid(input + output) ||
+      (total != null && total !== input + output)) return null
+  if (details != null && (typeof details !== 'object' || Array.isArray(details))) return null
+  // Like AstrBot's standard adapter, unclassified input is input_other. Never
+  // add cached input a second time; accept consistent hit/miss or cached_tokens.
+  const nested = details?.cached_tokens
+  for (const n of [hit, miss, nested]) if (n != null && (!valid(n) || n > input)) return null
+  const cached = hit ?? nested ?? (miss == null ? 0 : input - miss)
+  if ((nested != null && nested !== cached) || (miss != null && miss !== input - cached)) return null
+  return Object.freeze({ input_other: input - cached, input_cached: cached, output })
+}
+
 /** Only retain the fields used to continue this exact provider tool call. */
 function projectAssistantToolStep(message, thinking, tools) {
   if (message?.role !== 'assistant') return 'message_role'
@@ -281,7 +300,8 @@ export function createChatCompletion({ route, fetchImpl = globalThis.fetch, maxR
       if (!(choice.finish_reason === 'stop' || compat && choice.finish_reason === 'end_turn') || (message.tool_calls != null &&
           (!Array.isArray(message.tool_calls) || message.tool_calls.length)) || !text || (compat &&
           (hasToolProtocolText(text) || /@@ATORI_/iu.test(text) || key !== 'local' && text.includes(key)))) return invalid('provider_not_final', usage)
-      return Object.freeze({ kind: 'final', text, usage })
+      const responseUsage = finalResponseUsage(result.usage)
+      return Object.freeze({ kind: 'final', text, usage, ...(responseUsage ? { responseUsage } : {}) })
     } catch { return invalid(signal?.aborted ? 'provider_cancelled' : 'provider_unavailable') }
   }
 

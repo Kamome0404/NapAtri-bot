@@ -30,3 +30,26 @@ build/
 
 # Vendored portable Node runtime (explicitly allowed)
 !runtime/node.exe
+
+# Private profiles, generated credentials, backups and local stores
+/bot/profiles/
+/bot/_bak/
+/bot/她的空间/
+/bot/config.*.json
+!/bot/config.portable.example.json
+/bot/*.bak*
+**/.env
+**/.env.*
+*.db
+*.db-*
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
+*.jsonl
+*.pem
+*.key
+*.p12
+*.pfx
+*.bak
+*.bak_*

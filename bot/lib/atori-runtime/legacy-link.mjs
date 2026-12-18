@@ -1,12 +1,18 @@
 // Stage 10 bridge. The host retains owner admission, proof, original sendTo and receipts.
 import { createHash } from 'node:crypto'
+import { createDecisionIndex } from './decision-index.mjs'
+import { planAttention } from './adaptive-attention.mjs'
 import { createTurnLane } from './turn-lane.mjs'
 import { createContextValidity, parseQqRefId } from './context-validity.mjs'
 import { issuePermit } from './permit.mjs'
 import { appendCurrentWritingFact, appendRecentVisual, buildContext, presentPrivateDialogue, MAX_RECENT_TURNS, RUNTIME_RECEIPT_SOURCE, RUNTIME_RECOVERED_SOURCE, RUNTIME_VISUAL_SOURCE, GROUP_DIRECT_MENTION } from './context-view.mjs'
 import { BOOKMARK_SOURCE, createBookmarkShelf, splitBookmarkReply } from './continuity.mjs'
 import { runTurn, pluginDraftCurrent, notifyPluginDelivered, structuredPluginDraft, notifyStructuredPluginDelivered } from './turn.mjs'
-import { createPluginWaitCohort, matchingPluginWait } from './native-wait-cohort.mjs'
+import { createPluginWaitCohort, matchingPluginWait, prepareAfterPluginWait, syncPort as sync } from './native-wait-cohort.mjs'
+import { packRuntimeParts, MAX_PARTS, MAX_PART_CHARS, UNSAFE_PART } from './reply-parts.mjs'
+
+// Preserve historical imports from plugins and offline tests.
+export { prepareAfterPluginWait, packRuntimeParts }
 
 const USER = /^[1-9][0-9]{4,19}$/
 const EVENT = /^[1-9][0-9]{4,19}$/
@@ -14,70 +20,9 @@ const ACCOUNT = /^[A-Za-z0-9_.-]{1,48}$/
 const REVS = ['projectionRev', 'authGen', 'epoch', 'revocationRev', 'routeRev']
 const MAX_INGRESS_MS = 24_000
 const MAX_AGE_MS = 120_000
-const MAX_PARTS = 6
-const MAX_PART_CHARS = 1_000
-const UNSAFE_PART = /\[CQ:|<\/?[a-z]|https?:\/\/|(?:^|\n)```|\|\||｜｜|‖/iu
-
-// This is transport packing, not a limit on sentences. Keep deliberate
-// bubbles when they fit; never silently drop their tail to meet the cap.
-// Both original reply lanes use the same admitted wait handoff. No callback
-// can replace the lane's source, model auth, policy or confirmed-send claim.
-export function prepareAfterPluginWait(nativeWait, prepareRequest) {
-  if (!nativeWait && typeof prepareRequest !== 'function') return undefined
-  return async options => {
-    const waiting = sync(nativeWait?.current) === true ? nativeWait : null
-    if (waiting?.stopped) return waiting
-    const base = typeof prepareRequest === 'function' ? await prepareRequest({...options,waitTicket:waiting?.ticket}) : null
-    if (!waiting || sync(waiting.current)!==true || base?.stopped) return base
-    const prior = base?.patch || {system:'',before:[],after:[]}
-    const extra = waiting.patch || (waiting.tail ? {system:'',before:[],after:[waiting.tail]} : null)
-    if (!extra) return base
-    const patch = {system:[prior.system,extra.system].filter(Boolean).join('\n\n'),
-      before:[...prior.before,...extra.before],after:[...prior.after,...extra.after]}
-    const withPatch = !!(patch.system || patch.before.length || patch.after.length)
-    return {...base, patch:withPatch?patch:null,
-      current:()=>sync(waiting.current)===true && (!base || sync(base.current)===true),
-      useNativeWait:true,observeResponse:base?.observeResponse??waiting.afterModel}
-  }
-}
-
-export function packRuntimeParts(parts) {
-  if (!Array.isArray(parts) || parts.some(p => typeof p !== 'string' || !p.trim() || UNSAFE_PART.test(p))) return []
-  if (parts.length <= MAX_PARTS && parts.every(p => p.length <= MAX_PART_CHARS)) return parts
-  const folded = [...parts.slice(0, MAX_PARTS - 1), parts.slice(MAX_PARTS - 1).join(' ')].filter(Boolean)
-  if (folded.every(p => p.length <= MAX_PART_CHARS)) return folded
-  // Use a space: the receipt view uses newlines between actual messages.
-  const text = parts.join(' ')
-  if (text.length > MAX_PARTS * MAX_PART_CHARS) return []
-  const packed = []
-  for (let start = 0; start < text.length;) {
-    if (packed.length >= MAX_PARTS) return []
-    let end = Math.min(start + MAX_PART_CHARS, text.length)
-    if (end < text.length) {
-      const min = Math.max(end - 150, text.length - (MAX_PARTS - 1 - packed.length) * MAX_PART_CHARS)
-      for (let at = end; at >= min; at--) {
-        if (/[。！？!?；;，, ]/u.test(text[at - 1]) && !/[。！？!?；;，,]/u.test(text[at])) { end = at; break }
-      }
-      if (/[\uD800-\uDBFF]/u.test(text[end - 1]) && /[\uDC00-\uDFFF]/u.test(text[end])) end--
-    }
-    const part = text.slice(start, end).trim()
-    if (part) packed.push(part)
-    start = end
-  }
-  return packed
-}
-
 const idOf = value => typeof value === 'string' ? value
   : Number.isSafeInteger(value) && value > 0 ? String(value) : ''
 const idValid = (value, grammar) => typeof value === 'string' && value === value.trim() && grammar.test(value)
-const sync = (fn, ...args) => {
-  try {
-    const result = fn?.(...args)
-    if (result instanceof Promise) { void result.catch(() => {}); return null }
-    return result
-  } catch { return null }
-}
-
 function readTextTurn(packet, policy) {
   const segments = packet?.message
   if (!Array.isArray(segments) || !segments.length || segments.length > 8) return null
@@ -172,7 +117,7 @@ export async function sendRuntimeDraft({ lane, turn, permit, draft, parts, autho
 }
 
 /** One existing owner/account only. No new store, worker, or delivery transport. */
-export function createLegacyLink({ policy, stillInbound, stillDelivered, readSource, readFieldHead, recoverRecent, readRecentEvent, prepare, formatParts,
+export function createLegacyLink({ adaptiveMode = 'off', policy, stillInbound, stillDelivered, readSource, readFieldHead, recoverRecent, readRecentEvent, prepare, formatParts,
   authorize, claimInputs, dispatch, dispatchContact, dispatchStructured, scopeSourcesCurrent, confirmed, onDelivery, notify, archiveDependencies, retainCrossConversation, chooseAngle, readVisual, preparePluginWait, preparePluginRequest, onAdmittedText,
   clock = () => performance.now(), time = Date.now, setTimer = setTimeout, clearTimer = clearTimeout } = {}) {
   const frames = new WeakMap()
@@ -192,6 +137,7 @@ export function createLegacyLink({ policy, stillInbound, stillDelivered, readSou
     old.receiptHistory.length = 0
     old.feedbackIds.clear()
     old.bookmarks.clear()
+    old.decisions?.clear()
     old.activeBookmark = null
     report('closed', { reason })
     return true
@@ -207,7 +153,9 @@ export function createLegacyLink({ policy, stillInbound, stillDelivered, readSou
   function makeState(next) {
     const lane = createTurnLane(next.scopeKey)
     const pending = new Map()
-    const s = { ...next, lane, pending, receiptHistory: [], feedbackIds: new Set(), bookmarks: createBookmarkShelf(time), activeBookmark: null,
+    const s = { ...next, lane, pending, receiptHistory: [],
+      decisions: adaptiveMode === 'full' && next.policy.mode === 'owner-private' ? createDecisionIndex(next.scopeKey) : null,
+      feedbackIds: new Set(), bookmarks: createBookmarkShelf(time), activeBookmark: null,
       timer: null, working: false, waitedThrough: 0, waitWindow: null, waitReady: null }
     s.validity = createContextValidity({ lane,
       readLive: (scopeKey, inputThrough) => {
@@ -243,7 +191,8 @@ export function createLegacyLink({ policy, stillInbound, stillDelivered, readSou
           (!group.crossChecks?.length || group.crossChecks.every(check => sync(check) === true))
           ? { ...ref, state: 'current' } : null
       },
-      readFieldHead: (...args) => sync(readFieldHead, ...args),
+      readFieldHead: (scope, key, field) => s.decisions && key.startsWith('attention:')
+        ? s.decisions.readFieldHead(scope, key, field) : sync(readFieldHead, scope, key, field),
       now: time,
     })
     return s
@@ -392,7 +341,7 @@ export function createLegacyLink({ policy, stillInbound, stillDelivered, readSou
       for (const check of origin?.crossChecks ?? []) crossChecks.add(check)
       if (!origin?.plainSources) plain = false
       for (const source of origin?.plainSources ?? []) inherited.add(source)
-      if (archive) {
+      if (archive && !s.decisions?.coveredHead(ref, draft.refs)) {
         const dependencies = origin?.archiveSources ?? origin?.plainSources ?? sync(archiveDependencies, ref)
         if (!Array.isArray(dependencies) || dependencies.some(id => typeof id !== 'string' || !/^[1-9][0-9]{4,19}$/u.test(id))) archive = false
         else for (const id of dependencies) archiveIds.add(id)
@@ -504,7 +453,8 @@ export function createLegacyLink({ policy, stillInbound, stillDelivered, readSou
             try { recoveredGroups = await recoverRecent({ permit, receiptHistory }) ?? [] } catch {}
             if (!permit.current() || state !== s) continue
           }
-          const material = await prepare({ permit, anchor: anchor.target, texts, receiptHistory, recoveredGroups,
+          const attention = adaptiveMode === 'off' ? null : planAttention({ texts, replyIds: rows.flatMap(row => row.replyIds) })
+          const material = await prepare({ permit, anchor: anchor.target, texts, receiptHistory, recoveredGroups, attention,
             hasReply: rows.some(row => row.replyIds.length > 0),
             recentInputIds: receiptHistory.flatMap(row => row.inputIds), portableGap: s.policy.portableGap,
             recallOnly: s.policy.recallCutoff !== undefined })
@@ -512,7 +462,10 @@ export function createLegacyLink({ policy, stillInbound, stillDelivered, readSou
           const input = rows.map(({ ticket, text, replyIds, callOnly }) => ({ eventId: ticket.eventId, seq: ticket.seq, text, replyIds,
             ...(callOnly ? { kind: 'direct_mention' } : {}) }))
           const historyAvailable = s.receiptHistory.length
-          const context = { ...material, permit, batch: { ...turn, input }, receiptHistory }
+          const context = { ...material, attention, permit, batch: { ...turn, input }, receiptHistory }
+          if (s.decisions && !material.folds?.length && !material.laterUnavailable) {
+            context.folds = sync(s.decisions.select, permit, attention, receiptHistory) ?? []
+          }
           let view = buildContext(context)
           if (!view) { report('cancelled', { reason: 'view' }); continue }
           if (s.policy.mode === 'preview') {
@@ -563,8 +516,10 @@ export function createLegacyLink({ policy, stillInbound, stillDelivered, readSou
             selectedSystem = baseSystem; selectedRefs = refs
             return candidate
           }
-          const bookmark = material.laterUnavailable !== true && sync(s.bookmarks.plan, permit, input)
-          if (bookmark) {
+          const adaptiveShelf = adaptiveMode === 'full'
+          const bookmark = material.laterUnavailable !== true && (adaptiveShelf || !attention?.blocked) &&
+            sync(s.bookmarks.plan, permit, input, adaptiveShelf ? attention : null, receiptHistory.at(-1))
+          if (bookmark && !bookmark.silent) {
             s.activeBookmark = bookmark
             const extraRefs = bookmark.ref ? [bookmark.ref] : []
             const admit = baseSystem => typeof baseSystem === 'string' && baseSystem
@@ -633,7 +588,7 @@ export function createLegacyLink({ policy, stillInbound, stillDelivered, readSou
           const draft = await runTurn({ ...material, permit, view, preparePluginRequest:visual ? undefined : pluginRequest,
               allowStructuredResult:typeof dispatchStructured==='function' })
           if (s.activeBookmark && draft.calls > 0) {
-            sync(s.bookmarks.markAsked, s.activeBookmark)
+            if (!adaptiveShelf) sync(s.bookmarks.markAsked, s.activeBookmark)
             report('bookmark', { turn: turn.startSeq, state: s.activeBookmark.ref ? 'offered' : 'eligible' })
           }
           if (material.moduleTrace) {
@@ -652,7 +607,8 @@ export function createLegacyLink({ policy, stillInbound, stillDelivered, readSou
               : ownVoice && (recoveredUsed > 0 || s.receiptHistory.some(({ row }) => row.delivery === 'complete' && historyRounds.has(row.startSeq))) ? 'chat' : 'none'
             const p1Status = p1 && Object.fromEntries(Object.entries(p1).map(([key, value]) => [key,
               value === 'admitted' ? (draft.calls > 0 ? 'used' : 'not_sent') : value === 'candidate' ? 'not_admitted' : value]))
-            report('模块', { turn: turn.startSeq, calls: draft.calls, persona, personaVariant, styleBlocks, lifeContext, familiarity, ownVoice: voiceSource, reader,
+            report('模块', { turn: turn.startSeq, calls: draft.calls,
+              ...(attention ? { attention: { mode: adaptiveMode, intent: attention.intent, lookup: attention.lookup } } : {}), persona, personaVariant, styleBlocks, lifeContext, familiarity, ownVoice: voiceSource, reader,
               emotion: used('emotion-snapshot', used('emotion-attention', emotion)),
               ...(freshEmotion ? { freshEmotion: opened.has('emotion-snapshot') ? 'used' : freshEmotion } : {}),
               ...(freshWork ? { freshWork: sources.has('p1-fresh-work') && draft.calls > 0 ? 'used' : (p1Status?.work || 'unavailable') } : {}), timeline: used('timeline-later', timeline),
@@ -694,6 +650,12 @@ export function createLegacyLink({ policy, stillInbound, stillDelivered, readSou
             authorize: () => sync(authorize, anchor.packet, anchor.target, s.policy),
             sendPart: (text, onSent, part) => dispatch(anchor.packet, text, onSent, part) })
           const historyStored = pluginDraftCurrent(draft) ? rememberReceipts(s, permit, turn, rows, draft, parts, receipts, material.recent ?? []) : null
+          if (adaptiveShelf && historyStored === 'complete' && !draft.closing && !draft.fallback) {
+            if (bookmark?.silent) {
+              const decision = sync(s.bookmarks.commit, bookmark, null, s.receiptHistory.at(-1)?.row)
+              if (decision) report('bookmark', { turn: turn.startSeq, state: decision })
+            } else if (s.activeBookmark && !choiceReason) sync(s.bookmarks.markAsked, s.activeBookmark)
+          }
           if (s.activeBookmark) {
             const reason = draft.closing || draft.fallback ? 'answer_recovery'
               : historyStored !== 'complete' ? 'delivery_unconfirmed' : null
@@ -708,6 +670,10 @@ export function createLegacyLink({ policy, stillInbound, stillDelivered, readSou
             }
           }
           if (historyStored === 'complete') {
+            if (s.decisions && !draft.closing && !draft.fallback && !visual) {
+              const window = s.receiptHistory.map(group => group.row)
+              sync(s.decisions.observe, permit, window.at(-1), window)
+            }
             notifyPluginDelivered(draft, receipts, parts.length,
               () => state === s && permit.scopeCurrent() && receipts.every(part => sync(stillDelivered, part.receiptId) === true))
             sync(material.onConfirmedDelivery)

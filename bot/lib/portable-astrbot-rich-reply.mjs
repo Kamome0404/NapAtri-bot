@@ -19,12 +19,13 @@ export function createRichReplyStage({current,prepare,anchor,transient=false,max
     const last=messages.length-1
     const candidate=hooks.patch&&typeof messages[last]?.content==='string'&&withPluginRequestText(messages,last,hooks.patch)
     if(candidate&&Buffer.byteLength(JSON.stringify(candidate),'utf8')<=maxRequestBytes){messages=candidate;usedPatch=true}
-    raw=await run(messages)
+    let usage
+    raw=await run(messages,value=>{usage=value})
     if(!literal(raw)||!pluginCurrent()||signal?.aborted)return usedPatch&&!pluginCurrent()?'':raw
     let output=raw
     if(typeof hooks.observeResponse==='function'){
       let next
-      try{next=await hooks.observeResponse(output,signal)}catch{}
+      try{next=await hooks.observeResponse(output,signal,...(usage?[{usage}]:[]))}catch{}
       if(pluginCurrent()){
         if(next?.stopped===true){veto=true;return ''}
         if(literal(next?.text)){output=next.text;edited=true}

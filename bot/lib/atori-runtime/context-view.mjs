@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto'
 import { permitCurrent, verifiedContextRef } from './permit.mjs'
 import { MAX_FOLD_TOPICS, projectTopicFold } from './continuity.mjs'
 import { parseQqRefId } from './context-validity.mjs'
+import { estimatedTokens, originalInputs, rankDesk } from './adaptive-attention.mjs'
 import { PRIVATE_CONTEXT_READER } from '../reader.mjs'
 
 const MAX_INPUT_BYTES = 32_000
@@ -196,17 +197,18 @@ export function projectReplyAngle({ view, permit, eventPage } = {}) {
   if (frame.mode === 'preview') return { current: current.filter(text => typeof text === 'string' && text.trim()), recent, event: null }
   if (frame.mode !== 'owner-private') return null
   const ref = eventPage?.ref
-  const eventAllowed = ref?.source === 'portable-owner' && ref.scopeKey === frame.scopeKey &&
+  const probe = eventPage?.probe === true
+  const eventAllowed = (ref?.source === 'portable-owner' || probe && ref?.source === 'hippocampus-owner') && ref.scopeKey === frame.scopeKey &&
     typeof eventPage.body === 'string' && createHash('sha256').update(eventPage.body).digest('hex') === ref.digest &&
-    inRange(eventPage.at, 1, frame.eventAt - 1) && view.refs.some(row => row.source === ref.source &&
-      row.id === ref.id && row.rev === ref.rev && row.digest === ref.digest)
+    inRange(eventPage.at, 1, frame.eventAt - 1) && (probe ? !!verifiedContextRef(frame, ref, permit.verify)
+      : view.refs.some(row => row.source === ref.source && row.id === ref.id && row.rev === ref.rev && row.digest === ref.digest))
   const event = eventAllowed ? { text: eventPage.body.slice(0, 360).replace(/[\uD800-\uDBFF]$/u, ''), at: eventPage.at } : null
   return { current, recent, event }
 }
 
 // A viewpoint is data for the writer, never a new message, instruction, or
 // reference. Do not evict a single already admitted row to make space for it.
-export function appendReplyAngle({ view, permit, reference } = {}) {
+export function appendReplyAngle({ view, permit, reference, probe } = {}) {
   const state = viewState.get(view)
   if (!state || state.permit !== permit || state.angleApplied || !permitCurrent(permit) || !view.refs.every(ref => permit.verify(ref, permit.frame)) ||
       !reference?.想接的一点 || !reference.依据?.length || byteSize(reference) > 1_536) return null
@@ -216,7 +218,13 @@ export function appendReplyAngle({ view, permit, reference } = {}) {
   const last = message('user', JSON.stringify({ ...current, 本轮接话参考: reference }))
   const messages = Object.freeze([header, ...view.messages.slice(1, -1), last])
   if (byteSize(messages) > state.inputBytes || !permitCurrent(permit)) return null
-  const next = Object.freeze({ messages, refs: view.refs })
+  let refs = view.refs
+  if (probe) {
+    const pinned = verifiedContextRef(permit.frame, probe.ref, permit.verify)
+    if (!pinned || refs.length >= MAX_CONTEXT_REFS) return null
+    refs = Object.freeze([...refs, pinned])
+  }
+  const next = Object.freeze({ messages, refs })
   viewState.set(next, { ...state, angleApplied: true })
   return next
 }
@@ -270,10 +278,10 @@ function covers(ids, direction, refIds) {
 
 // Use only exact earlier inputs or receipt fragments already admitted by this view.
 // No lookup through an event API, archive, raw CQ text or another conversation.
-function replyContext(batch, texts, rows) {
+function replyContext(batch, texts, rows, attention) {
   if (!batch.input.some(input => input.replyIds?.length)) return []
   const prior = new Map()
-  for (const { row, provenance } of rows) {
+  for (const [index, { row, provenance }] of rows.entries()) {
     let userTexts
     try { userTexts = JSON.parse(row.userText)?.当轮发言按到达顺序 } catch {}
     const replyTexts = row.replyTexts ?? (row.replyIds.length === 1 ? [row.deliveredText] : row.deliveredText.split('\n'))
@@ -282,7 +290,7 @@ function replyContext(batch, texts, rows) {
       ids.forEach((id, i) => {
         const text = values[i]
         const source = provenance.find(ref => ref.id === `qq:${id}:${direction}`)
-        if (typeof text === 'string' && source?.digest === createHash('sha256').update(text).digest('hex')) prior.set(id, { speaker, text })
+        if (typeof text === 'string' && source?.digest === createHash('sha256').update(text).digest('hex')) prior.set(id, { speaker, text, position: { 近话第几轮: index + 1, 第几条: i + 1 } })
       })
     }
   }
@@ -291,12 +299,13 @@ function replyContext(batch, texts, rows) {
     for (const id of Array.isArray(input.replyIds) ? input.replyIds.slice(0, 8) : []) {
       const quote = prior.get(id)
       if (!quote) out.push({ 本轮第几条: i + 1, 状态: '引用原文暂不可用' })
+      else if (attention) out.push({ 本轮第几条: i + 1, 说话人: quote.speaker, 引自: quote.position })
       else {
         const excerpt = quote.text.slice(0, 360).replace(/[\uD800-\uDBFF]$/u, '')
         out.push({ 本轮第几条: i + 1, 说话人: quote.speaker, 原话: excerpt, ...(excerpt.length < quote.text.length ? { 摘录: true } : {}) })
       }
     }
-    if (texts[i] !== GROUP_DIRECT_MENTION) prior.set(input.eventId, { speaker: '对方', text: texts[i] })
+    if (texts[i] !== GROUP_DIRECT_MENTION) prior.set(input.eventId, { speaker: '对方', text: texts[i], position: { 本轮第几条: i + 1 } })
   }
   return out
 }
@@ -317,7 +326,7 @@ function isReceiptHistory(row, frame) {
  * in it must be accounted for in baseRefs. `folds` are explicit host selections,
  * added after recent turns fit; they never shrink the selected raw history.
  */
-export function buildContext({ permit, baseSystem, baseRefs = [], batch, recent = [], receiptHistory = [], folds = [], limits } = {}) {
+export function buildContext({ permit, baseSystem, baseRefs = [], batch, recent = [], receiptHistory = [], folds = [], limits, attention } = {}) {
   if (!permitCurrent(permit) || !Array.isArray(recent) ||
       recent.length > MAX_RECENT_CANDIDATES || !Array.isArray(receiptHistory) || receiptHistory.length > MAX_RECENT_TURNS ||
       !Array.isArray(folds) || folds.length > MAX_FOLD_TOPICS) return null
@@ -352,13 +361,28 @@ export function buildContext({ permit, baseSystem, baseRefs = [], batch, recent 
   let history = []
   const admittedRows = []
   if (recentBytes > 0) {
+    const target = attention?.messageTarget
+    const tokenCap = Math.min(limits?.recentTokens ?? 3200,
+      Math.floor((inputBytes - byteSize([header, current])) / 3))
+    let count = 0, tokens = 0
     const candidates = [
       ...recent.filter(row => row?.scopeKey === frame.scopeKey && row.confirmed === true &&
         inRange(row.eventAt, 1, frame.eventAt - 1)).map(row => ({ row, partial: false })),
       ...receiptHistory.filter(row => isReceiptHistory(row, frame)).map(row => ({ row, partial: row.delivery === 'partial' })),
     ].sort((a, b) => a.row.eventAt - b.row.eventAt)
-    for (let i = candidates.length - 1; i >= 0 && history.length < MAX_RECENT_TURNS * 2; i--) {
-      const { row, partial } = candidates[i]
+    const ordered = attention ? rankDesk(attention, candidates.filter(({ row }) =>
+      typeof row.userText === 'string' && typeof row.deliveredText === 'string' &&
+      uniqueIds(row.inputIds, QQ_INBOUND) && uniqueIds(row.replyIds, QQ_RECEIPT)).map(item => ({
+      ...item, inputs: originalInputs(item.row), answers: [item.row.deliveredText],
+      ids: [...item.row.inputIds, ...item.row.replyIds],
+    })), ({ row, inputs }) => {
+      const proofs = checkedRefs(frame, row.refs, verify)
+      return proofs?.length && inputs.every((text, i) => proofs.some(ref =>
+        ref.id === 'qq:' + row.inputIds[i] + ':in' && ref.digest === createHash('sha256').update(text).digest('hex')))
+    }) : candidates.reverse()
+    for (const item of ordered) {
+      if (history.length >= MAX_RECENT_TURNS * 2) break
+      const { row, partial } = item
       const inputs = uniqueIds(row.inputIds, QQ_INBOUND)
       const receipts = uniqueIds(row.replyIds, QQ_RECEIPT)
       if (!inputs || !receipts || [...inputs].some(id => seen.has(id) || receipts.has(id)) ||
@@ -369,18 +393,35 @@ export function buildContext({ permit, baseSystem, baseRefs = [], batch, recent 
       if (!provenance || provenance.some(ref => seen.has(eventAlias(ref.id)))) continue
       const refIds = provenance.map(ref => parseQqRefId(ref.id)).filter(Boolean)
       if (!covers(inputs, 'in', refIds) || !covers(receipts, 'out', refIds)) continue
-      if (refs.size + provenance.length > MAX_CONTEXT_REFS) break
-      if (userText.length + deliveredText.length > recentBytes) break
+      if (refs.size + provenance.length > MAX_CONTEXT_REFS || userText.length + deliveredText.length > recentBytes) {
+        if (attention) continue
+        break
+      }
       if (!userText.trim() || !deliveredText.trim()) continue
       const output = partial ? JSON.stringify({ 已确认发出的片段: deliveredText, 完整回复未确认: true }) : deliveredText
       const next = [message('user', userText), message('assistant', output), ...history]
-      if (byteSize(next) > recentBytes || byteSize([header, ...next, current]) > inputBytes) break
+      if (byteSize(next) > recentBytes || byteSize([header, ...next, current]) > inputBytes) {
+        if (attention) continue
+        break
+      }
+      if (attention) {
+        const size = inputs.size + receipts.size
+        const cost = estimatedTokens(userText) + estimatedTokens(output) + 10
+        if (tokens + cost > tokenCap || count && count + size > target && !item.quote) continue
+        tokens += cost
+        count += size
+      }
       history = next
-      admittedRows.push({ row, provenance, userText, deliveredText, partial })
+      admittedRows.push({ row, provenance, userText, deliveredText, partial, pair: next.slice(0, 2), index: item.index })
       // Reserve identities only for groups that actually enter the model view.
       rememberRefs(provenance)
     }
   }
+  if (attention) {
+    admittedRows.sort((a, b) => b.index - a.index)
+    history = admittedRows.slice().reverse().flatMap(item => item.pair)
+  }
+  admittedRows.reverse()
   if (foldBytes > 0 && folds.length) {
     const currentIds = new Set(frame.eventIds)
     const topicCounts = new Map()
@@ -388,12 +429,18 @@ export function buildContext({ permit, baseSystem, baseRefs = [], batch, recent 
       if (topic?.scopeKey !== frame.scopeKey) continue
       topicCounts.set(topic.topicKey, (topicCounts.get(topic.topicKey) ?? 0) + 1)
     }
+    const positions = attention ? new Map() : null
+    if (positions) admittedRows.forEach(({ row }, index) => row.inputIds.forEach((id, i) =>
+      positions.set('qq:' + id + ':in', limits?.trimRecentForBudget
+        ? { 倒数第几轮: admittedRows.length - index, 对方第几条: i + 1 } : { 轮: index + 1, 对方第几条: i + 1 })))
     const pages = []
     const baseBytes = byteSize(current)
     for (const topic of folds) {
       // Ambiguous duplicate topic snapshots are not resolved by input order.
       if (topic?.scopeKey !== frame.scopeKey || topicCounts.get(topic.topicKey) !== 1) continue
-      const folded = projectTopicFold({ permit, topic })
+      if (attention && (attention.blocked || attention.switched || attention.correcting ||
+          !attention.names(topic.label))) continue
+      const folded = projectTopicFold({ permit, topic, positions })
       if (!folded || refs.size + folded.refs.length > MAX_CONTEXT_REFS || folded.refs.some(ref => currentIds.has(eventAlias(ref.id)))) continue
       const next = message('user', JSON.stringify({ 旧事参考: [...pages, folded.page], 当前发言按到达顺序: texts }))
       if (byteSize(next) - baseBytes > foldBytes || byteSize([header, ...history, next]) > inputBytes) continue
@@ -407,7 +454,9 @@ export function buildContext({ permit, baseSystem, baseRefs = [], batch, recent 
     const note = message('system', header.content + '\n重新核对的近话只代表那时的发言；如本轮更正，以本轮原话为准。')
     if (byteSize([note, ...history, current]) <= inputBytes) header = note
   }
-  const quotes = replyContext(batch, texts, admittedRows)
+  // Tool continuations may remove the oldest pair. Keep their original
+  // self-contained quote; otherwise point at the admitted utterance once.
+  const quotes = replyContext(batch, texts, admittedRows, !limits?.trimRecentForBudget && attention)
   if (quotes.length) {
     const original = JSON.parse(current.content)
     while (quotes.length) {
@@ -419,7 +468,7 @@ export function buildContext({ permit, baseSystem, baseRefs = [], batch, recent 
   if (!dependencies.every(ref => verify(ref, frame)) || !permitCurrent(permit)) return null
   const view = Object.freeze({ messages: Object.freeze([header, ...history, current]),
     refs: Object.freeze(dependencies) })
-  viewState.set(view, { permit, inputBytes, recentBytes, near: admittedRows.reverse() })
+  viewState.set(view, { permit, inputBytes, recentBytes, near: admittedRows })
   return view
 }
 

@@ -373,7 +373,8 @@ export async function runTurn({ permit, view, complete, source, limits, fitsRequ
         if (!closing && (usedRequest || pluginRequest?.independentResponse) && calls===finalCall && reads===0 && pluginLive() && typeof pluginRequest.observeResponse==='function') {
           let decision
           try { decision=await within(active,()=>pluginRequest.observeResponse(text,active,
-            {useWaitContext:usedRequest && pluginRequest.useNativeWait===true})) } catch {}
+            {useWaitContext:usedRequest && pluginRequest.useNativeWait===true,
+              ...(reply.responseUsage ? {usage:reply.responseUsage} : {})})) } catch {}
           const afterResponse=stop()
           if(afterResponse)return afterResponse
           if(pluginLive()) {

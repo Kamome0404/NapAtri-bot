@@ -18,6 +18,7 @@ from astrbot.core.utils.plugin_scope import plugin_scope
 
 from native_hook_registry import current_hook, registered_hooks, waiting_instances
 from native_ingress import SELECTION, WAIT, entry_handlers, no_send
+from native_model_response import token_usage
 from plain_request_hooks import NONCE, RICH_WAIT_MEDIA, additions, event_identity, request_copy, valid_text
 
 PROTOCOL = "napatri-plain-wait-v1"
@@ -617,7 +618,7 @@ class NativeTextWindow:
                 for slot, event, identity in item.responses:
                     if not onebot.platform_is_ready(item.socket, item.lease) or event_identity(event) != identity:
                         return web.json_response({"ok": False}, status=409)
-                    resp = LLMResponse(role="assistant", completion_text=text)
+                    resp = LLMResponse(role="assistant", completion_text=text, usage=token_usage(data.get("usage")))
                     if await self.call(slot, event, resp):
                         self.responses += 1
                         if event.is_stopped() or not str(resp.completion_text or "").strip():

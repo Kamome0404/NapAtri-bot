@@ -925,7 +925,7 @@ class NativePlainRequestHooks:
                 if row is not None and all(a is b for a, b in zip(row[0], slot)) and event_identity(row[1]) == row[2]:
                     event, identity, came_from_wait = row[1], row[2], True
                 state = checkpoint(event)
-                candidate = model_response(accepted)
+                candidate = model_response(accepted, usage=payload.get("usage"))
                 try:
                     with event_context(event), self.message_scope(event):
                         event.send = unavailable_send

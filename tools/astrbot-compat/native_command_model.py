@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 from contextlib import contextmanager
 from copy import deepcopy
@@ -191,6 +192,12 @@ class NativeCommandModel:
                 messages[-1]["content"] = "\n\n".join([messages[-1]["content"],*(text_part(part) for part in request.extra_user_content_parts)])
             self.requested += 1
             agent, raw = None, None
+            measured_usage = None
+
+            def capture_usage(value):
+                nonlocal measured_usage
+                measured_usage = value
+
             prepared, stopping, registered_views = [], [], []
             try:
                 async with asyncio.timeout(19 if tools_requested else 17):
@@ -244,7 +251,15 @@ class NativeCommandModel:
                         raw = response_text(agent.response,16000)
                         self.scoped_runs += 1
                     else:
-                        raw = await runtime.request_text_once(messages)
+                        # Probe the callable before submitting. Never retry a model
+                        # request on TypeError: it may have already been sent.
+                        rpc = runtime.request_text_once
+                        try:
+                            inspect.signature(rpc).bind(messages, on_usage=capture_usage)
+                        except (TypeError, ValueError):
+                            raw = await rpc(messages)
+                        else:
+                            raw = await rpc(messages, on_usage=capture_usage)
             except Exception as error:
                 if not (stopping and agent_current()):
                     print("Native command model result:",type(error).__name__,flush=True)
@@ -277,7 +292,7 @@ class NativeCommandModel:
                     if loop.time()>=deadline or not current() or event.is_stopped():
                         break
                     old = checkpoint(event)
-                    response = model_response(output)
+                    response = model_response(output, usage=measured_usage)
                     try:
                         await lane.invoke(slot,event,deadline,response)
                     except Exception:

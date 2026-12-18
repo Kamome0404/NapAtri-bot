@@ -73,3 +73,32 @@ export function matchingPluginWait(wait,batch){
     batch.members.length!==wait.memberIds.length||batch.members.some((row,i)=>row.eventId!==wait.memberIds[i]))return null
   try{return wait.current()===true?wait:null}catch{return null}
 }
+
+export const syncPort = (fn, ...args) => {
+  try {
+    const result = fn?.(...args)
+    if (result instanceof Promise) { void result.catch(() => {}); return null }
+    return result
+  } catch { return null }
+}
+
+// Both original reply lanes use the same admitted wait handoff. No callback
+// can replace the lane's source, model auth, policy or confirmed-send claim.
+export function prepareAfterPluginWait(nativeWait, prepareRequest) {
+  if (!nativeWait && typeof prepareRequest !== 'function') return undefined
+  return async options => {
+    const waiting = syncPort(nativeWait?.current) === true ? nativeWait : null
+    if (waiting?.stopped) return waiting
+    const base = typeof prepareRequest === 'function' ? await prepareRequest({...options,waitTicket:waiting?.ticket}) : null
+    if (!waiting || syncPort(waiting.current)!==true || base?.stopped) return base
+    const prior = base?.patch || {system:'',before:[],after:[]}
+    const extra = waiting.patch || (waiting.tail ? {system:'',before:[],after:[waiting.tail]} : null)
+    if (!extra) return base
+    const patch = {system:[prior.system,extra.system].filter(Boolean).join('\n\n'),
+      before:[...prior.before,...extra.before],after:[...prior.after,...extra.after]}
+    const withPatch = !!(patch.system || patch.before.length || patch.after.length)
+    return {...base, patch:withPatch?patch:null,
+      current:()=>syncPort(waiting.current)===true && (!base || syncPort(base.current)===true),
+      useNativeWait:true,observeResponse:base?.observeResponse??waiting.afterModel}
+  }
+}

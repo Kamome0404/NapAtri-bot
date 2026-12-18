@@ -114,7 +114,7 @@ export function createGroupMemory({ portable, hippocampus = () => null, hippocam
     const state = store.status()
     return state?.allowed === true && state.gap === false && state.generation === generation
   })
-  async function open(identity, { before, exclude = [], query = '', isCurrent, isExchangeCurrent = isCurrent } = {}) {
+  async function open(identity, { before, exclude = [], query = '', readHistory = true, isCurrent, isExchangeCurrent = isCurrent } = {}) {
     const s = identity?.account === 'onebot' ? groupMemoryBinding({ account: identity.bot, groupId: identity.groupId, uid: identity.peer, scope: identity.scope }) : null
     const scopeLive = () => !!s && !recallOverflow && !protectedAreas.has(areaOf(s.account, s.groupId)) &&
       (isExchangeCurrent === undefined || checked(isExchangeCurrent))
@@ -135,7 +135,8 @@ export function createGroupMemory({ portable, hippocampus = () => null, hippocam
       if (status?.allowed !== true || status.gap !== false || !Number.isSafeInteger(status.generation) || status.generation < 1) continue
       const generation = status.generation, lease = { store, generation, carrier }
       leases.push(lease)
-      if (!mayRead(carrier) || !live()) continue // existing recall switch only controls reading this carrier
+      // A quiet turn still needs its normal, independently authorized receipt lease.
+      if (!readHistory || !mayRead(carrier) || !live()) continue
       for (const row of store.read({ generation, before, query: query.trim().slice(0, 120), excludeEventIds: exclude, limit: 2 })) {
         if (row.scope !== s.scope || row.bot !== s.account || row.groupId !== s.groupId || row.author !== s.uid || row.generation !== generation ||
             !Array.isArray(row.sourceEventIds) || !Array.isArray(row.replyIds) || !sourcesCurrent(s, rowSources(s, row), portablePort)) continue

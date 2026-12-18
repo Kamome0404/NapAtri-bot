@@ -172,6 +172,18 @@ export function readAstrCommand(packet, bot){
   return s.length<=500 && /^\/[^/\s]/u.test(s) && literal(s) && !/[\r\n]/u.test(s) ? s : ''
 }
 
+// Only the three projected SDK counts go to the existing response hooks.
+function responseUsageBody(value){
+  try{
+    if(!value||typeof value!=='object'||Array.isArray(value)||Reflect.ownKeys(value).length!==3||
+      !['input_other','input_cached','output'].every(key=>Object.hasOwn(value,key)))return {}
+    const {input_other,input_cached,output}=value
+    if(![input_other,input_cached,output].every(n=>Number.isSafeInteger(n)&&n>=0)||
+      !Number.isSafeInteger(input_other+input_cached+output))return {}
+    return {usage:{input_other,input_cached,output}}
+  }catch{return {}}
+}
+
 export function createAstrBotBridge(home,{fetcher=fetch,now=Date.now,read=null}={}){
   const root=join(home,'data','astrbot-compat'), endpoint=join(root,'endpoint.json')
   const progress=createComponentProgress(root,{clock:now})
@@ -377,11 +389,11 @@ export function createAstrBotBridge(home,{fetcher=fetch,now=Date.now,read=null}=
       patch={system:'',before:[],after:[result.tail]}
     }else return null
     let observed=false
-    const afterModel=async(text,active)=>{
+    const afterModel=async(text,active,{usage}={})=>{
       if(observed||!stillCurrent()||active?.aborted)return null
       observed=true
       const reply=await request(bound,'/runtime/plain-wait-response',{method:'POST',timeout:2400,signal:active,
-        body:{ticket:result.ticket,lease,text}}).catch(()=>null)
+        body:{ticket:result.ticket,lease,text,...responseUsageBody(usage)}}).catch(()=>null)
       return reply?.ok===true&&stillCurrent()?{stopped:reply.stopped===true}:null
     }
     return {patch,ticket:result.ticket,followups:result.followups,current:stillCurrent,afterModel,memberIds}
@@ -547,11 +559,12 @@ export function createAstrBotBridge(home,{fetcher=fetch,now=Date.now,read=null}=
       return data.state==='changed'&&literal(data.text)&&Buffer.byteLength(data.text,'utf8')<=16000?{text:data.text}:null
     }:undefined
     let observedResponse=false
-    const observeResponse=ticket&&reply.observe===true?async(modelText,active,{useWaitContext=false}={})=>{
+    const observeResponse=ticket&&reply.observe===true?async(modelText,active,{useWaitContext=false,usage}={})=>{
       if(observedResponse||active?.aborted||!stillCurrent())return null
       observedResponse=true
       const data=await request(bound,'/runtime/plain-response',{method:'POST',timeout:2450,signal:active,body:{
         ticket,lease:native.lease,anchor:String(native.packet.message_id),modelText,useWaitContext:useWaitContext===true,
+        ...responseUsageBody(usage),
       }}).catch(()=>null)
       if(data?.ok!==true||!stillCurrent())return null
       if(data.state==='stopped')return {stopped:true}

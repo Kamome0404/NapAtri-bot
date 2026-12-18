@@ -1,8 +1,8 @@
 {
   "format": "portable-qq-framework-v1",
   "name": "NapAtri",
-  "version": "0.1.8-rc.1",
-  "mainSha256": "6148b949feb25bfb5823556df4a918958446deb9c05b33856244c4e9c1eb1476",
+  "version": "0.1.8-rc.2",
+  "mainSha256": "fd6bcf328a77d5a236a1e231d23c0e29602eac6e6e9f6abd8ed51deff86d299b",
   "atoriTableSha256": "c0eb71e4e4ea7cd14dea29bd750116590b2b76c22b935fe3015b3dc45dcd2a8c",
   "node": "v24.21.0",
   "platform": "win32-x64"

@@ -1,6 +1,7 @@
 // In-process adapter over the existing OneBot ingress/claim/send path. The
 // group lane/permit only choose and read a batch; they can never dispatch QQ.
 import { createHash } from 'node:crypto'
+import { planAttention, rankDesk, estimatedTokens } from './adaptive-attention.mjs'
 import { buildGroupThread, selectGroupAsides } from '../group-thread.mjs'
 import { buildReaderPrompt, readRequest } from '../reader.mjs'
 import { detectEmotion } from '../emotion-tone.mjs'
@@ -10,8 +11,8 @@ import { issuePermit } from './permit.mjs'
 import { appendRecentVisual, buildGroupContext, MAX_RECENT_TURNS, GROUP_DIRECT_MENTION, VISUAL_REPLY_PLACEHOLDER } from './context-view.mjs'
 import { runTurn, pluginDraftCurrent, notifyPluginDelivered, structuredPluginDraft, notifyStructuredPluginDelivered } from './turn.mjs'
 import { executeDecoratedReply } from '../portable-astrbot-send.mjs'
-import { packRuntimeParts, prepareAfterPluginWait } from './legacy-link.mjs'
-import { createPluginWaitCohort, matchingPluginWait } from './native-wait-cohort.mjs'
+import { packRuntimeParts } from './reply-parts.mjs'
+import { createPluginWaitCohort, matchingPluginWait, prepareAfterPluginWait } from './native-wait-cohort.mjs'
 import { hasToolProtocolText } from './chat-completion.mjs'
 import { filterPrivacyEvent } from '../../atri-pilot/portable-memory-core/privacy.mjs'
 
@@ -107,7 +108,7 @@ export function groupReadingBlocks(texts) {
   return []
 }
 
-export function createGroupLink({ bot, owner, groupEnabled, peerEnabled, live, prepare, canSend, format, dispatch, dispatchStructured, confirmed, reserveBatch,
+export function createGroupLink({ adaptiveMode = 'off', bot, owner, groupEnabled, peerEnabled, live, prepare, canSend, format, dispatch, dispatchStructured, confirmed, reserveBatch,
   onConfirmed, memory, emotion, readVisual, recordRejectedDraft, chooseAngle, preparePluginWait, isBareSummons = text => /^(?:亚托[莉利]|阿托莉|托莉|小托)[。！!～~]*$/u.test(text), report = () => {}, now = Date.now, clock = () => performance.now(),
   setTimer = setTimeout, clearTimer = clearTimeout } = {}) {
   const packets = new WeakMap(), rooms = new Map(), lanes = new Map()
@@ -497,9 +498,11 @@ export function createGroupLink({ bot, owner, groupEnabled, peerEnabled, live, p
         const opts = prepare(anchor, texts, entries)
         if (!opts) return
         const canChooseAngle = spoken && opts.replyAngle && typeof chooseAngle === 'function' && texts.every(text => readRequest(text).mode === 'none')
+        const attention = adaptiveMode === 'off' ? null : planAttention({ texts, replyIds: direct.map(r => r.replyId) })
         let retained
         try {
-          if (!hasMention) retained = await memory?.open(state.identity, { before: permit.frame.eventAt, exclude: [...directIds], query: texts.join('\n'),
+          if (!hasMention) retained = await memory?.open(state.identity, { before: permit.frame.eventAt, exclude: [...directIds], query: attention?.query || texts.join('\n'),
+            readHistory: attention?.lookup ?? true,
             isCurrent: permit.current, isExchangeCurrent: valid })
         } catch {}
         if (!permit.current()) return
@@ -581,9 +584,30 @@ export function createGroupLink({ bot, owner, groupEnabled, peerEnabled, live, p
           if (ok) for (const r of speechRows) shown.add(r.id)
           return ok
         }
-        for (const row of near.slice(-CORE_GROUP_NEAR)) addNear(row)
+        // Reserve space for named public speech and quotes before ranking this
+        // participant's own pairs. Never draw from another member's lane.
+        let desk
+        if (attention) {
+          desk = new Set()
+          let count = shown.size - directIds.size, cost = 0
+          const candidates = near.slice(canChooseAngle ? -MAX_RECENT_TURNS : -CORE_GROUP_NEAR)
+          for (const item of rankDesk(attention, candidates.map(row => ({
+            row, inputs: row.inputs.map(r => r.text), answers: row.replies.map(r => r.text),
+            ids: [...row.inputs, ...row.replies].map(r => r.id),
+          })))) {
+            if (item.ids.some(id => shown.has(id))) continue
+            const size = estimatedTokens([...item.inputs, ...item.answers].join('\n')) + 40 * item.count
+            if (cost + size > 3200 || desk.size && count + item.count > attention.messageTarget) continue
+            desk.add(item.row)
+            count += item.count
+            cost += size
+          }
+        }
+        for (const row of near.slice(-CORE_GROUP_NEAR)) if (!desk || desk.has(row)) addNear(row)
         for (const [key, kind] of selected) addPost(key, kind)
-        if (retained?.current() === true) for (const row of retained.rows.slice(0, 4)) {
+        const visible = attention ? near.flatMap(row => row.inputs.map(r => r.text)) : []
+        if ((!attention || attention.lookup) && retained?.current() === true) for (const row of retained.rows.slice(0, 4)) {
+          if (attention && !attention.accepts(row.text, visible)) continue
           if (!['group-portable', 'group-hippocampus'].includes(row.source) || row.bot !== bot || row.groupId !== room.groupId ||
               row.author !== state.identity.peer || !id(row.eventId, MESSAGE) || !finiteAt(row.at) || row.at >= permit.frame.eventAt ||
               typeof row.text !== 'string' || !row.text.trim() || shown.has(row.eventId) || directIds.has(row.eventId)) continue
@@ -591,12 +615,14 @@ export function createGroupLink({ bot, owner, groupEnabled, peerEnabled, live, p
             ...speech({ ...row, id: row.eventId }) }, [row.eventId, ...row.sourceEventIds || [], ...row.replyIds || []],
             retained.current, retained.receiptCurrent ?? retained.current)
           shown.add(row.eventId)
+          if (attention) break
         }
         if (canChooseAngle && near.length > CORE_GROUP_NEAR) {
           // Do not squeeze an existing quote, archive, cue or send dependency
           // for the wider view. If it will not fit, keep the original view.
           const reservedIds = new Set([...deps, ...materials.flatMap(row => row.ids)])
           for (const row of near.slice(-MAX_RECENT_TURNS, -CORE_GROUP_NEAR).reverse()) {
+            if (desk && !desk.has(row)) continue
             const additionalIds = row.deps.filter(id => !reservedIds.has(id))
             if (reservedIds.size + additionalIds.length >= MAX_DEPS) continue
             if (addNear(row, true)) for (const id of additionalIds) reservedIds.add(id)

@@ -145,7 +145,16 @@ ${REPLY_ANGLE_PREFERENCE}
     const reference = parseReplyAngle(reply.text, sources)
     if (!reference) return fallback('unverified_angle')
     if (reference.empty) return fallback('none')
-    const next = appendReplyAngle({ view, permit, reference })
+    // A tentative association is visible only to this existing chooser. Require
+    // an exact citation of both the current user and the old statement before
+    // it can enter the writer's context, and carry the original dispatch guard.
+    const probe = eventCandidate && eventPage?.probe === true ? eventPage : null
+    if (probe) {
+      const citation = reference.依据.find(row => row.来源 === '事件旧话')
+      if (!citation) return fallback('not_related')
+      citation.当时 = new Date(probe.at).toISOString()
+    }
+    const next = appendReplyAngle({ view, permit, reference, probe })
     if (!next || fitsRequest({ messages: next.messages, maxTokens: replyTokens, routeRev: permit.frame.routeRev, signal: permit.signal }) !== true) {
       return fallback(permitCurrent(permit) ? 'not_admitted' : 'context_changed')
     }
