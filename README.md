@@ -1,13 +1,17 @@
-# NapAtri 0.1.8-rc.1 · AstrBot 社区部分兼容版 · Windows x64
+# NapAtri 0.1.8-rc.2 · AstrBot 社区部分兼容版 · Windows x64
 ### Windows x64 快速开始
 
-1. 到 [v0.1.8-rc.1 发布页](https://github.com/Kamome0404/NapAtri-bot/releases/tag/v0.1.8-rc.1)，在 Assets 里下载 `NapAtri-0.1.8-rc.1-win-x64-astrbot.zip`，不要选 `Source code`。
+1. 从 [Releases](https://github.com/Kamome0404/NapAtri-bot/releases) 下载对应版本的 `NapAtri-0.1.8-rc.2-win-x64-astrbot.zip`。如果已拿到完整 ZIP，直接解压到可写目录。
 2. 解压后双击 `打开 NapAtri.cmd`。安装包已内置 Node.js，不用另装；首次打开只启动本机控制台，不连接 QQ。
 3. 在控制台填入模型地址、模型名和 API Key，点「测试连接」，通过后再点「保存 API 配置」。
 
 **AstrBot 插件是可选的。** 只用 NapAtri 本体不需要 Python。要用 AstrBot 插件市场，再安装 Windows x64 Python 3.12，并保留 Python Launcher（`py -3.12`），然后在「连接器 → AstrBot 插件」里启用组件。
 
-如果需要，release里面有逆向修改过，适配现版本及以后更新版本QQ的napcat。目前已0.1.8版本已经不支持钩子注入。仍可支持napcat，
+## v0.1.8-rc.2 更新内容
+
+- **自适应注意力**　根据当前话题选择最近消息和历史来源，结合真实回执更新决定与书签。默认启用 `full`，可切换到 `read` 或 `off`。详见[注意力说明](tools/attention/README.md)。
+- **对话接线**　主人私聊的历史、来源校验和生活线索分开维护。群聊与私聊共用等待插件和消息分段的实现，各自保留寻址、授权、预算与发送确认。
+- **使用量与测试**　接入模型返回的用量信息，补齐插件与上下文回归测试。未配置账号时可按[离线验收说明](tools/wiring/README.md)验证安装。
 
 ## v0.1.8-rc.1 更新内容
 
@@ -15,7 +19,7 @@
 - **模型接口**：Runtime 新增通用 OpenAI 兼容接口支持，改进工具调用时推理字段的传递，并调整视觉请求的兼容处理。
 - **QQ 接入**：更新 SnowLuma 的 OneBot v11 接入、连接状态检查及控制台相关操作。
 
-目前的连接器完成了napcat与snowluma的适配，
+OneBot v11 支持连接本机的 NapCat 或 SnowLuma。
 
 最新更新：目前已经适配记忆，回复，人格等部分插件，但还不能证明全部插件已经适配成功。我会持续更新，做更多类型插件的适配的。
 
@@ -50,7 +54,7 @@ NapAtri是一款本地开源QQ机器人框架，内置整套QQ回复生命周期
 ## 第一次打开与权限
 
 1. 解压后双击 [打开 NapAtri.cmd](<打开 NapAtri.cmd>)。内置 Windows x64 Node.js；只打开本机控制台（默认 3211），不启动 QQ。
-2. 填自己的模型地址、模型和 API Key。可以先点「测试连接」，再直接点「保存 API 配置」，不需要刷新或重填。测试不保存；写盘成功后，在机器人下次启动时加载新配置。官方 DeepSeek Flash 使用已验证的 Runtime/Flash 视觉链；其他兼容接口仍能使用旧链，实际效果随模型而变。
+2. 填自己的模型地址、模型和 API Key。可以先点「测试连接」，再直接点「保存 API 配置」，不需要刷新或重填。测试不保存；写盘成功后，在机器人下次启动时加载新配置。OneBot 的标准兼容接口默认使用 Runtime，官方 DeepSeek Flash 保留原生链路。工具和视觉能力取决于所配置的模型，旧链仍可选。
 3. 去「API 与权限 → QQ 接入」。可保存多份配置，但**只能设一份为当前**，也只有它能连接。切换前点「停止连接」，然后选择另一份、点「设为当前接入」。不会退出你系统里另开的 QQ。
 4. 按下方选官方或 OneBot。两者都由使用者亲自授权会话，互不继承好友、群、记忆和权限。
 5. **仅 OneBot**：群发、D 主动私聊、事件记忆及本机代码仍按原安装权限控制。群发前核对这批消息；事件记忆关闭再开不用已同意的人重新授权；本机代码只有明确配置的可信管理者在打开本机开关后才可能使用，Python 静态检查不是系统沙箱。
@@ -74,10 +78,10 @@ NapAtri是一款本地开源QQ机器人框架，内置整套QQ回复生命周期
 
 在控制台「连接器 → AstrBot 插件」启动可拆卸组件，就能查官方市场、安装原版 GitHub 插件、配置、启停和打开原生页面。组件使用独立的 Windows Python 3.12 和 AstrBot 4.30.3；不装组件，NapAtri 仍可独立使用。接入以 AstrBot 的标准注册、配置与 SDK 为准，复用现有 OneBot v11；八款只用于验收，不是安装名单。插件页新增「插件边界」，把事件内发送、后台主动发送、指令回复和通知回复四个桥接开关直接列出来，初始值等于旧行为；群/好友授权、静音和额度仍在原页面。先看 [兼容范围与验收状态](<AstrBot 兼容范围与验收.md>)，再看 [组件使用说明](<AstrBot 插件组件.md>)。
 
-## 从 0.1.4 更新 · 保留现有资料
+## 更新时保留现有资料
 
 备份原安装目录，在停止原机器人并关闭旧控制台后，将新 ZIP 内 NapAtri 目录的**内容**覆盖到原安装目录，再用新的 [打开 NapAtri.cmd](<打开 NapAtri.cmd>) 打开。发行包不包含 `bot/config.json`、`bot/profiles/`、`bot/data/`，也不清理这些目录；已保存的模型、QQ 接入、授权和记忆继续沿用。原地更新不要把两个目录的账号数据混在一起，也不要同时运行两套机器人。
 
 ## 文件完整性与分发
 
-双击入口加 `--check-install` 只离线检查角色、配置模板与路径，不启动机器人、不发 QQ、不创建实际应用记录。参见 [SHA-256 清单](<MANIFEST.sha256>)、[项目许可证](<LICENSE>)（AGPL-3.0-or-later）、[第三方声明](<NOTICE>)、[Node.js 许可](<runtime/LICENSE-Node.js.txt>) 和 [AstrBot 桥接所用的 AGPL 正文](<tools/astrbot-compat/LICENSE-AGPL-3.0.txt>)。此包不附 QQ、NapCat 或其他 OneBot 程序本体；通过自己的本机协议端登录与配置。未初始化包可以交给别人；不要把你使用后的配置、日志、对话、数据库一起转发。外部网关、模型、词库、声模和已有第三方素材是否允许分发，需要各自确认；候选包不会自动发布。
+在命令行运行启动文件并加上 `--check-install` 只离线检查角色、配置模板与路径，不启动机器人、不发 QQ、不创建实际应用记录。参见 [SHA-256 清单](<MANIFEST.sha256>)、[项目许可证](<LICENSE>)（AGPL-3.0-or-later）、[第三方声明](<NOTICE>)、[Node.js 许可](<runtime/LICENSE-Node.js.txt>) 和 [AstrBot 桥接所用的 AGPL 正文](<tools/astrbot-compat/LICENSE-AGPL-3.0.txt>)。此包不附 QQ、NapCat 或其他 OneBot 程序本体；通过自己的本机协议端登录与配置。未初始化包可以交给别人；不要把你使用后的配置、日志、对话、数据库一起转发。外部网关、模型、词库、声模和已有第三方素材是否允许分发，需要各自确认；候选包不会自动发布。
